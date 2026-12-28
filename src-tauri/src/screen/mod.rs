@@ -1,0 +1,960 @@
+//! The isolated, app-owned panel is the only place where the user can
+//! select a source. The remote document never sees titles or handles.
+mod audio;
+mod monitor;
+mod options;
+mod paint;
+mod pixels;
+#[cfg(test)]
+mod preview;
+mod sources;
+mod windows;
+use self::audio::AudioReader;
+use self::monitor::Reader;
+use self::sources::Target;
+use ::windows::{
+  Graphics::Capture::GraphicsCaptureSession,
+  Win32::{
+    Foundation::HANDLE,
+    System::{
+      Memory::{FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, UnmapViewOfFile},
+      WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
+    },
+  },
+  core::{HSTRING, Interface, PWSTR},
+};
+use std::{
+  sync::{
+    Mutex,
+    atomic::{AtomicU64, Ordering},
+    mpsc::{self, Receiver, SyncSender, TrySendError},
+  },
+  time::{Duration, Instant},
+};
+use tauri::WebviewWindow;
+use tokio::sync::oneshot;
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+  COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_ONLY, ICoreWebView2_17, ICoreWebView2Environment12,
+};
+
+type Main = WebviewWindow<crate::Runtime>;
+type Reply<T> = Result<T, &'static str>;
+type FrameInfo = (u32, u32, i32);
+type Response = tauri::ipc::Response;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FrameRate(u32);
+
+impl FrameRate {
+  fn new(fps: u32) -> Reply<Self> {
+    match fps {
+      15 | 30 | 60 | 120 => Ok(Self(fps)),
+      _ => Err("request"),
+    }
+  }
+
+  fn interval(self) -> Duration {
+    Duration::from_secs_f64(1.0 / self.0 as f64)
+  }
+
+  fn update(&mut self, requested: Option<Self>) -> bool {
+    if let Some(rate) = requested
+      && *self != rate
+    {
+      *self = rate;
+      return true;
+    }
+    false
+  }
+}
+
+struct Frame {
+  raw: bool,
+  fps: Option<FrameRate>,
+  refresh: bool,
+  reply: oneshot::Sender<Reply<Response>>,
+}
+// Keep a failing request alive until the worker has released its resources
+// and reservation. A retry in the JS rejection handler can then start at once.
+struct Replies {
+  choice: Option<oneshot::Sender<Reply<Choice>>>,
+  frame: Option<oneshot::Sender<Reply<Response>>>,
+}
+#[derive(Clone, Copy, serde::Serialize)]
+pub struct Choice {
+  resolution: u32,
+  fps: u32,
+  sound: bool,
+  shared: bool,
+  desktop: bool,
+  #[serde(skip)]
+  light: bool,
+}
+// One second of interleaved stereo PCM16 at 48 kHz. Only allocate the
+// extra space after explicit native confirmation for this share.
+const AUDIO_BYTES: usize = 48_000 * 2 * 2;
+const IDLE: Duration = Duration::from_secs(5);
+const REPLACE_AFTER: Duration = Duration::from_secs(12);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+  Choosing(Instant),
+  Selected,
+  Starting,
+  Live,
+}
+
+impl Phase {
+  fn owns_reader(self) -> bool {
+    matches!(self, Self::Starting | Self::Live)
+  }
+}
+
+struct Session {
+  // The client UUID routes IPC. The private key identifies exactly one
+  // worker and its panel, even if a document reuses a previous UUID.
+  id: String,
+  key: String,
+  phase: Phase,
+  sender: Option<SyncSender<Frame>>,
+  muted: bool,
+}
+
+static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
+
+impl Session {
+  fn allow_next(&self, id: &str, now: Instant) -> Reply<()> {
+    match self.phase {
+      Phase::Live if self.sender.is_some() => Err("busy"),
+      Phase::Choosing(start)
+        if self.id != id && now.saturating_duration_since(start) > REPLACE_AFTER =>
+      {
+        Ok(())
+      }
+      _ => Err("pending"),
+    }
+  }
+
+  fn stop(slot: &mut Option<Self>, id: Option<&str>) {
+    if let Some(session) = slot.as_mut()
+      && id.is_none_or(|id| id == session.id)
+    {
+      // Disconnecting wakes the worker. Once reader construction has begun
+      // only that worker may free the slot, after closing the device.
+      session.sender.take();
+      if !session.phase.owns_reader() {
+        *slot = None;
+      }
+    }
+  }
+
+  fn release(slot: &mut Option<Self>, key: &str) {
+    slot.take_if(|session| session.key == key);
+  }
+
+  fn advance(&mut self, key: &str, phase: Phase) -> Reply<()> {
+    if self.key != key || self.sender.is_none() {
+      return Err("cancelled");
+    }
+    if !matches!(
+      (self.phase, phase),
+      (Phase::Choosing(_), Phase::Selected)
+        | (Phase::Selected, Phase::Starting)
+        | (Phase::Starting, Phase::Live)
+    ) {
+      return Err("closed");
+    }
+    self.phase = phase;
+    Ok(())
+  }
+
+  fn queue(&self, frame: Frame) -> Reply<()> {
+    if matches!(self.phase, Phase::Choosing(_)) {
+      return Err("closed");
+    }
+    self
+      .sender
+      .as_ref()
+      .ok_or("closed")?
+      .try_send(frame)
+      .map_err(|error| match error {
+        TrySendError::Disconnected(_) => "closed",
+        TrySendError::Full(_) => "transport",
+      })
+  }
+}
+
+pub fn busy() -> bool {
+  SESSION.lock().map_or(true, |session| session.is_some())
+}
+
+pub fn stop_active() {
+  if let Ok(mut slot) = SESSION.lock() {
+    Session::stop(&mut slot, None);
+  }
+}
+
+fn advance(key: &str, phase: Phase) -> Reply<()> {
+  let mut slot = SESSION.lock().map_err(|_| "closed")?;
+  slot.as_mut().ok_or("cancelled")?.advance(key, phase)
+}
+
+struct Lease {
+  key: String,
+  id: String,
+}
+
+impl Drop for Lease {
+  fn drop(&mut self) {
+    // A superseded panel never owned the tray. Starting/Live cannot be
+    // displaced, so reset their indicators before releasing the slot and
+    // without holding the session mutex across UI dispatch.
+    if SESSION.lock().is_ok_and(|slot| {
+      slot
+        .as_ref()
+        .is_some_and(|s| s.key == self.key && s.phase.owns_reader())
+    }) {
+      crate::functionality::tray::set_pc_audio_active(false);
+      crate::functionality::tray::set_screen_active(false);
+    }
+    if let Ok(mut slot) = SESSION.lock() {
+      Session::release(&mut slot, &self.key);
+    }
+  }
+}
+
+fn trusted(label: &str, url: &tauri::Url) -> bool {
+  label == "main"
+    && url.scheme() == "https"
+    && url.port().is_none()
+    && matches!(
+      url.host_str(),
+      Some("discord.com" | "ptb.discord.com" | "canary.discord.com")
+    )
+}
+
+fn authorize(window: &Main) -> Reply<()> {
+  window
+    .url()
+    .ok()
+    .filter(|url| trusted(window.label(), url))
+    .map(|_| ())
+    .ok_or("origin")
+}
+
+fn capacity(w: i32, h: i32) -> Reply<usize> {
+  if !(1..=16384).contains(&w) || !(1..=16384).contains(&h) || w * h > 8192 * 4320 {
+    return Err("size");
+  }
+  Ok(w as usize * h as usize * 4)
+}
+
+#[tauri::command]
+pub fn rustcord_screen_supported(window: Main) -> bool {
+  use ::windows::{
+    Wdk::System::SystemServices::RtlGetVersion, Win32::System::SystemInformation::OSVERSIONINFOW,
+  };
+  let mut info = OSVERSIONINFOW {
+    dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
+    ..Default::default()
+  };
+  // IsBorderRequired is available from 20348. On earlier runtimes retain
+  // the existing WebView2 picker rather than offering an unusable choice.
+  // SAFETY: RtlGetVersion writes to the initialized OSVERSIONINFOW above.
+  window.label() == "main"
+    && unsafe { RtlGetVersion(&mut info) }.is_ok()
+    && info.dwBuildNumber >= 20348
+    && GraphicsCaptureSession::IsSupported().unwrap_or(false)
+}
+
+fn pick(window: &Main, id: &str, defaults: Choice) -> Reply<(Target, Choice)> {
+  authorize(window)?;
+  let sources = sources::available()?;
+  if sources.is_empty() {
+    return Err("sources");
+  }
+  let (index, choice) = options::choose(window, id, &sources, defaults)?;
+  // This transition and any competing replacement are serialized under
+  // SESSION. Only the winner can resolve a source or start the reader.
+  advance(id, Phase::Selected)?;
+  authorize(window)?;
+  if !active(id) {
+    return Err("cancelled");
+  }
+  // Resolve only the source approved in the private panel, on the same
+  // worker apartment as the reader. No cross-apartment picker operation.
+  let item = sources.into_iter().nth(index).ok_or("selection")?.open()?;
+  Ok((item, choice))
+}
+
+// Independent writable mapping of the read-only buffer posted to WebView2.
+// The worker owns this view and never carries an apartment-bound COM object.
+struct Mapping {
+  address: usize,
+  length: usize,
+}
+impl Mapping {
+  fn bytes(&mut self) -> &mut [u8] {
+    // SAFETY: MapViewOfFile mapped exactly length bytes and there is a
+    // single producer. JS receives a separate read-only view and copies the
+    // frame into VideoFrame before requesting the next write.
+    unsafe { std::slice::from_raw_parts_mut(self.address as *mut u8, self.length) }
+  }
+}
+impl Drop for Mapping {
+  fn drop(&mut self) {
+    self.bytes().fill(0);
+    // SAFETY: successful MapViewOfFile is paired once, including error paths.
+    unsafe {
+      let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+        Value: self.address as _,
+      });
+    }
+  }
+}
+
+fn share_buffer(window: &Main, lease: &Lease, length: usize) -> Reply<Mapping> {
+  authorize(window)?;
+  let (tx, rx) = mpsc::channel();
+  let data = HSTRING::from(serde_json::json!({"rustcordScreen":lease.id}).to_string());
+  let key = lease.key.clone();
+  window
+    .with_webview(move |webview| {
+      let post = || -> ::windows::core::Result<Mapping> {
+        // SAFETY: all WebView2 interfaces stay in this UI apartment. The
+        // handle is borrowed only while mapping, and only the main frame gets
+        // the read-only view. Re-check the URL immediately before posting.
+        unsafe {
+          let view = webview
+            .controller()
+            .CoreWebView2()?
+            .cast::<ICoreWebView2_17>()?;
+          let mut source = PWSTR::null();
+          view.Source(&mut source)?;
+          let url = webview2_com::take_pwstr(source);
+          if !active(&key) || !tauri::Url::parse(&url).is_ok_and(|url| trusted("main", &url)) {
+            return Err(::windows::Win32::Foundation::E_ACCESSDENIED.into());
+          }
+          let env = view.Environment()?.cast::<ICoreWebView2Environment12>()?;
+          let buffer = env.CreateSharedBuffer(length as u64)?;
+          let mut handle = HANDLE::default();
+          buffer.FileMappingHandle(&mut handle)?;
+          let mapped = MapViewOfFile(handle, FILE_MAP_WRITE, 0, 0, length);
+          if mapped.Value.is_null() {
+            return Err(::windows::core::Error::from_thread());
+          }
+          let view_bytes = Mapping {
+            address: mapped.Value as usize,
+            length,
+          };
+          view.PostSharedBufferToScript(
+            &buffer,
+            COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_ONLY,
+            &data,
+          )?;
+          Ok(view_bytes)
+        }
+      };
+      let _ = tx.send(post().map_err(|e| {
+        crate::log!("RustCord share buffer 0x{:08X}", e.code().0);
+        "buffer"
+      }));
+    })
+    .map_err(|_| "window")?;
+  rx.recv_timeout(IDLE).map_err(|_| "window")?
+}
+
+struct Apartment;
+impl Drop for Apartment {
+  fn drop(&mut self) {
+    // SAFETY: constructed only after successful RoInitialize on this thread.
+    unsafe { RoUninitialize() };
+  }
+}
+
+enum PcSound {
+  Off,
+  Pending,
+  Live(AudioReader),
+  Ended,
+}
+
+impl PcSound {
+  fn end(&mut self, output: &mut [u8]) -> i32 {
+    if !matches!(self, Self::Ended) {
+      *self = Self::Ended;
+      crate::functionality::tray::set_pc_audio_active(false);
+      output.fill(0);
+    }
+    -1
+  }
+
+  // The reader is created only after the first usable image. An audio
+  // failure or mute is final for this session and leaves video untouched.
+  fn copy(&mut self, id: &str, output: &mut [u8], have_picture: bool) -> i32 {
+    if matches!(self, Self::Off) || !have_picture {
+      return 0;
+    }
+    if matches!(self, Self::Ended) {
+      return -1;
+    }
+    if !audio_allowed(id) || output.len() != AUDIO_BYTES {
+      return self.end(output);
+    }
+    if matches!(self, Self::Pending) {
+      let Ok(reader) = AudioReader::new() else {
+        return self.end(output);
+      };
+      *self = Self::Live(reader);
+      if !audio_allowed(id) {
+        return self.end(output);
+      }
+      crate::functionality::tray::set_pc_audio_active(true);
+    }
+    let Self::Live(reader) = self else {
+      return -1;
+    };
+    match reader.read(output) {
+      Ok(n) if n <= output.len() && n % 4 == 0 && audio_allowed(id) => n as i32,
+      _ => self.end(output),
+    }
+  }
+}
+
+// If shared memory is unavailable, return only the active image and PCM
+// bytes in a single binary response. Never send padding or previous samples.
+fn packet(info: FrameInfo, video: &[u8], pcm: &[u8]) -> Reply<Vec<u8>> {
+  let (w, h, n) = info;
+  let pixels = (w as usize)
+    .checked_mul(h as usize)
+    .and_then(|v| v.checked_mul(4))
+    .ok_or("size")?;
+  let pixels = video.get(..pixels).ok_or("size")?;
+  let samples = pcm.get(..n.max(0) as usize).ok_or("size")?;
+  let mut out = Vec::new();
+  out
+    .try_reserve_exact(12 + pixels.len() + samples.len())
+    .map_err(|_| "memory")?;
+  out.extend_from_slice(&w.to_le_bytes());
+  out.extend_from_slice(&h.to_le_bytes());
+  out.extend_from_slice(&n.to_le_bytes());
+  out.extend_from_slice(pixels);
+  out.extend_from_slice(samples);
+  Ok(out)
+}
+
+fn frame_error(e: ::windows::core::Error) -> &'static str {
+  use ::windows::Win32::{
+    Foundation::{E_ACCESSDENIED, E_BOUNDS, RO_E_CLOSED},
+    Graphics::Dxgi::DXGI_ERROR_UNSUPPORTED,
+  };
+  crate::log!("RustCord share read 0x{:08X}", e.code().0);
+  match e.code() {
+    E_ACCESSDENIED => "denied",
+    E_BOUNDS => "size",
+    RO_E_CLOSED => "closed",
+    DXGI_ERROR_UNSUPPORTED => "unsupported",
+    _ => "read",
+  }
+}
+
+// On a static source the video bytes stay valid until the buffer grows or
+// a new image arrives. Reuse just those pixels, never the previous audio.
+fn repeat_frame(last: Option<(u32, u32)>, refresh: bool, elapsed: Duration) -> Option<(u32, u32)> {
+  last.filter(|_| refresh || elapsed >= Duration::from_secs(1))
+}
+
+fn serve(
+  window: Main,
+  lease: &Lease,
+  defaults: Choice,
+  frames: Receiver<Frame>,
+  replies: &mut Replies,
+) -> Reply<()> {
+  let id = lease.key.as_str();
+  // SAFETY: the worker is a fresh dedicated thread. All WinRT objects drop
+  // before the apartment guard.
+  unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.map_err(|_| "runtime")?;
+  let _apartment = Apartment;
+  if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
+    return Err("unsupported");
+  }
+  let (item, mut choice) = pick(&window, id, defaults)?;
+  let mut fps = FrameRate::new(choice.fps)?;
+  if !active(id) {
+    return Err("closed");
+  }
+  choice.desktop = matches!(&item, Target::Desktop(_));
+  let size = item.size().map_err(|e| {
+    crate::log!("RustCord share size 0x{:08X}", e.code().0);
+    "size"
+  })?;
+  let mut video_len = capacity(size.Width, size.Height)?;
+  let sound = choice.sound && audio_allowed(id);
+  let extra = if sound { AUDIO_BYTES } else { 0 };
+  let mut mapping = if choice.shared {
+    match share_buffer(&window, lease, video_len + extra) {
+      Ok(m) => Some(m),
+      Err("buffer") => None,
+      Err(reason) => return Err(reason),
+    }
+  } else {
+    None
+  };
+  choice.shared = mapping.is_some();
+  choice.sound = sound;
+  let mut local = Vec::new();
+  if mapping.is_none() {
+    authorize(&window)?;
+    local
+      .try_reserve_exact(video_len + extra)
+      .map_err(|_| "memory")?;
+    local.resize(video_len + extra, 0u8);
+  }
+  if !active(id) {
+    return Err("cancelled");
+  }
+  replies
+    .choice
+    .take()
+    .ok_or("closed")?
+    .send(Ok(choice))
+    .map_err(|_| "closed")?;
+  // No capture before both picker consent and the first request from the
+  // same live document. A stopped consumer closes the session automatically.
+  let first = frames.recv_timeout(IDLE).map_err(|_| "closed")?;
+  let mut raw = first.raw;
+  let mut refresh = first.refresh;
+  fps.update(first.fps);
+  replies.frame = Some(first.reply);
+  if replies.frame.as_ref().is_none_or(|tx| tx.is_closed()) {
+    return Err("closed");
+  }
+  advance(id, Phase::Starting)?;
+  let mut reader = match Reader::new(item, fps) {
+    Ok(reader) => reader,
+    Err(e) => {
+      crate::log!("RustCord share device 0x{:08X}", e.code().0);
+      let reason = if e.code() == ::windows::Win32::Foundation::RO_E_CLOSED {
+        "closed"
+      } else if e.code() == ::windows::Win32::Foundation::E_ACCESSDENIED {
+        "denied"
+      } else {
+        "device"
+      };
+      return Err(reason);
+    }
+  };
+  if !active(id) {
+    return Err("closed");
+  }
+  crate::functionality::tray::set_screen_active(true);
+  let mut pc = if sound {
+    PcSound::Pending
+  } else {
+    PcSound::Off
+  };
+  let mut next = Instant::now();
+  let mut last_frame = None;
+  let mut sent = next;
+  let start = next;
+  let mut live = false;
+  loop {
+    std::thread::sleep(next.saturating_duration_since(Instant::now()));
+    let polled_at = Instant::now();
+    if replies.frame.as_ref().is_none_or(|tx| tx.is_closed()) || !active(id) {
+      return Err("closed");
+    }
+    // The size of the selected item can differ
+    // from the very first image (restored or maximized window, DPI change).
+    // Preserve this session and switch to sized IPC packets on growth.
+    // DXGI holds on to this very image while we prepare its destination.
+    // The logical monitor rectangle need not match the texture in pixels.
+    let size = reader.prepare().map_err(frame_error)?;
+    let needed = capacity(size.Width, size.Height)?;
+    if needed > video_len {
+      authorize(&window)?;
+      mapping.take();
+      choice.shared = false;
+      last_frame = None;
+      video_len = needed;
+      local.clear();
+      local
+        .try_reserve_exact(video_len + extra)
+        .map_err(|_| "memory")?;
+      local.resize(video_len + extra, 0);
+    }
+    let bytes = match &mut mapping {
+      Some(view) => view.bytes(),
+      None => local.as_mut_slice(),
+    };
+    let (video, audio) = bytes.split_at_mut(video_len);
+    let frame = match reader.read(video) {
+      Ok(Some(dims)) => {
+        last_frame = Some(dims);
+        sent = Instant::now();
+        Ok(dims)
+      }
+      Ok(None) if last_frame.is_none() && start.elapsed() >= IDLE => Err("timeout"),
+      Ok(None) => match repeat_frame(last_frame, refresh, sent.elapsed()) {
+        Some(dims) => {
+          sent = Instant::now();
+          Ok(dims)
+        }
+        None => Ok((0, 0)),
+      },
+      Err(e) => Err(frame_error(e)),
+    };
+    // Audio keeps flowing even when WGC has no new pixels to deliver.
+    let frame = frame.and_then(|(w, h)| {
+      let n = pc.copy(id, audio, last_frame.is_some());
+      if raw || !choice.shared {
+        packet((w, h, n), video, audio).map(Response::new)
+      } else {
+        Ok(Response::new(format!("[{w},{h},{n}]")))
+      }
+    })?;
+    if !active(id) {
+      return Err("closed");
+    }
+    if !live && last_frame.is_some() {
+      advance(id, Phase::Live)?;
+      live = true;
+    }
+    replies
+      .frame
+      .take()
+      .ok_or("closed")?
+      .send(Ok(frame))
+      .map_err(|_| "closed")?;
+    let Ok(request) = frames.recv_timeout(IDLE) else {
+      break;
+    };
+    raw = request.raw;
+    refresh = request.refresh;
+    replies.frame = Some(request.reply);
+    if fps.update(request.fps) {
+      reader.set_fps(fps);
+      refresh = true;
+    }
+    // Measure from the previous poll so a higher rate takes effect on this
+    // request and a repeated refresh cannot bypass the worker's rate limit.
+    next = polled_at + fps.interval();
+  }
+  Ok(())
+}
+
+fn active(key: &str) -> bool {
+  SESSION.lock().is_ok_and(|slot| {
+    slot
+      .as_ref()
+      .is_some_and(|s| s.key == key && s.sender.is_some())
+  })
+}
+
+fn audio_allowed(key: &str) -> bool {
+  SESSION.lock().is_ok_and(|slot| {
+    slot
+      .as_ref()
+      .is_some_and(|s| s.key == key && s.sender.is_some() && !s.muted)
+  })
+}
+
+pub fn mute_active() {
+  if let Ok(mut slot) = SESSION.lock()
+    && let Some(s) = slot.as_mut()
+  {
+    s.muted = true;
+  }
+}
+
+fn valid_request(id: &str, fps: u32) -> bool {
+  FrameRate::new(fps).is_ok()
+    && id.len() == 36
+    && id.bytes().enumerate().all(|(i, b)| {
+      if matches!(i, 8 | 13 | 18 | 23) {
+        b == b'-'
+      } else {
+        b.is_ascii_hexdigit()
+      }
+    })
+}
+
+#[tauri::command]
+pub async fn rustcord_screen_pick(
+  window: Main,
+  id: String,
+  fps: u32,
+  sound: Option<bool>,
+  resolution: Option<u32>,
+  shared: Option<bool>,
+  light: Option<bool>,
+) -> Reply<Choice> {
+  if !valid_request(&id, fps) {
+    return Err("request");
+  }
+  authorize(&window)?;
+  let requested = sound.unwrap_or(false);
+  let defaults = Choice {
+    sound: requested,
+    fps,
+    shared: shared.unwrap_or(true),
+    desktop: false,
+    light: light.unwrap_or(false),
+    resolution: resolution
+      .filter(|v| matches!(v, 0 | 480 | 720 | 1080 | 1440 | 2160))
+      .unwrap_or(0),
+  };
+  let (sender, frames) = mpsc::sync_channel(1);
+  let (tx, rx) = oneshot::channel();
+  let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed).to_string();
+  {
+    let mut slot = SESSION.lock().map_err(|_| "closed")?;
+    let now = Instant::now();
+    if let Some(current) = slot.as_ref() {
+      current.allow_next(&id, now)?;
+    }
+    *slot = Some(Session {
+      id: id.clone(),
+      key: key.clone(),
+      phase: Phase::Choosing(now),
+      sender: Some(sender),
+      muted: !requested,
+    });
+  }
+  let lease = Lease { key, id };
+  std::thread::Builder::new()
+    .name("rustcord-video".into())
+    .spawn(move || {
+      let mut replies = Replies {
+        choice: Some(tx),
+        frame: None,
+      };
+      let result = serve(window, &lease, defaults, frames, &mut replies);
+      drop(lease);
+      let reason = result.err().unwrap_or("closed");
+      if let Some(tx) = replies.choice {
+        let _ = tx.send(Err(reason));
+      }
+      if let Some(tx) = replies.frame {
+        let _ = tx.send(Err(reason));
+      }
+    })
+    .map_err(|_| "thread")?;
+  rx.await.map_err(|_| "closed")?
+}
+
+#[tauri::command]
+pub async fn rustcord_screen_frame(
+  window: Main,
+  id: String,
+  raw: Option<bool>,
+  fps: Option<u32>,
+  refresh: Option<bool>,
+) -> Reply<Response> {
+  if window.label() != "main" {
+    return Err("origin");
+  }
+  let fps = fps.map(FrameRate::new).transpose()?;
+  let raw = raw.unwrap_or(false);
+  if raw {
+    authorize(&window)?;
+  }
+  let (tx, rx) = oneshot::channel();
+  {
+    let slot = SESSION.lock().map_err(|_| "closed")?;
+    let session = slot.as_ref().filter(|s| s.id == id).ok_or("closed")?;
+    session.queue(Frame {
+      raw,
+      fps,
+      refresh: refresh.unwrap_or(false),
+      reply: tx,
+    })?;
+  }
+  rx.await.map_err(|_| "closed")?
+}
+
+#[tauri::command]
+pub fn rustcord_screen_mute(window: Main, id: String) {
+  if window.label() == "main"
+    && let Ok(mut slot) = SESSION.lock()
+    && let Some(s) = slot.as_mut().filter(|s| s.id == id)
+  {
+    s.muted = true;
+  }
+}
+
+#[tauri::command]
+pub fn rustcord_screen_stop(window: Main, id: String) {
+  if window.label() == "main"
+    && let Ok(mut slot) = SESSION.lock()
+  {
+    Session::stop(&mut slot, Some(&id));
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn reservation(id: &str, key: &str, start: Instant) -> (Session, Receiver<Frame>) {
+    let (sender, frames) = mpsc::sync_channel(1);
+    (
+      Session {
+        id: id.into(),
+        key: key.into(),
+        phase: Phase::Choosing(start),
+        sender: Some(sender),
+        muted: true,
+      },
+      frames,
+    )
+  }
+
+  #[test]
+  fn only_an_unconfirmed_stale_picker_can_be_replaced() {
+    let start = Instant::now();
+    let limit = start + REPLACE_AFTER;
+    let later = limit + Duration::from_millis(1);
+    let (mut current, _frames) = reservation("one", "first", start);
+    assert_eq!(current.allow_next("two", limit), Err("pending"));
+    assert_eq!(current.allow_next("one", later), Err("pending"));
+    assert_eq!(current.allow_next("two", later), Ok(()));
+    current.advance("first", Phase::Selected).unwrap();
+    assert_eq!(current.allow_next("two", later), Err("pending"));
+    current.advance("first", Phase::Starting).unwrap();
+    assert_eq!(current.allow_next("two", later), Err("pending"));
+    current.advance("first", Phase::Live).unwrap();
+    assert_eq!(current.allow_next("two", later), Err("busy"));
+    let mut slot = Some(current);
+    Session::stop(&mut slot, None);
+    // Let the reader finish before another reservation can start.
+    assert_eq!(
+      slot.as_ref().unwrap().allow_next("two", later),
+      Err("pending")
+    );
+    Session::release(&mut slot, "first");
+    assert!(slot.is_none());
+  }
+
+  #[test]
+  fn pending_stop_releases_immediately_and_old_cleanup_cannot_touch_a_retry() {
+    let start = Instant::now();
+    let (old, _old_frames) = reservation("one", "old", start);
+    let mut slot = Some(old);
+    Session::stop(&mut slot, Some("one"));
+    assert!(slot.is_none());
+    let (new, _new_frames) = reservation("two", "new", start);
+    slot = Some(new);
+    Session::release(&mut slot, "old");
+    Session::stop(&mut slot, Some("one"));
+    let session = slot.as_mut().unwrap();
+    assert_eq!(session.advance("old", Phase::Selected), Err("cancelled"));
+    session.advance("new", Phase::Selected).unwrap();
+    Session::stop(&mut slot, None);
+    assert!(slot.is_none());
+  }
+
+  #[test]
+  fn live_frame_rate_is_validated_and_persists_across_requests() {
+    for fps in [0, 1, 24, 59, 90, 121, u32::MAX] {
+      assert_eq!(FrameRate::new(fps), Err("request"));
+    }
+    let mut current = FrameRate::new(30).unwrap();
+    for (fps, nanos) in [
+      (120, 8_333_333),
+      (15, 66_666_667),
+      (60, 16_666_667),
+      (30, 33_333_333),
+    ] {
+      let requested = FrameRate::new(fps).unwrap();
+      assert!(current.update(Some(requested)));
+      assert!(!current.update(None));
+      assert!(!current.update(Some(requested)));
+      assert_eq!(current.interval(), Duration::from_nanos(nanos));
+    }
+  }
+
+  #[test]
+  fn static_refresh_reuses_only_valid_pixels_and_is_not_sticky() {
+    let last = Some((1920, 1080));
+    let mut rate = FrameRate::new(30).unwrap();
+    let changed = rate.update(Some(FrameRate::new(60).unwrap()));
+    assert_eq!(repeat_frame(last, changed, Duration::ZERO), last);
+    assert_eq!(repeat_frame(last, true, Duration::ZERO), last);
+    assert_eq!(repeat_frame(last, false, rate.interval()), None);
+    assert_eq!(repeat_frame(last, false, Duration::from_secs(1)), last);
+    assert_eq!(repeat_frame(None, true, Duration::from_secs(2)), None);
+  }
+
+  #[test]
+  fn frame_transport_errors_do_not_report_another_live_share() {
+    let (mut session, frames) = reservation("one", "owner", Instant::now());
+    let request = || Frame {
+      raw: false,
+      fps: None,
+      refresh: false,
+      reply: oneshot::channel().0,
+    };
+    assert_eq!(session.queue(request()), Err("closed"));
+    session.advance("owner", Phase::Selected).unwrap();
+    assert_eq!(session.queue(request()), Ok(()));
+    assert_eq!(session.queue(request()), Err("transport"));
+    drop(frames);
+    assert_eq!(session.queue(request()), Err("closed"));
+  }
+
+  #[test]
+  fn binary_frames_exclude_unused_pixels_and_audio() {
+    let raw = packet((1, 1, 4), &[1, 2, 3, 4, 99], &[5, 6, 7, 8, 99]).unwrap();
+    assert_eq!(
+      raw,
+      [1, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]
+    );
+    assert_eq!(packet((0, 0, -1), &[99], &[99]).unwrap().len(), 12);
+    assert!(packet((4, 4, 0), &[0; 4], &[]).is_err());
+    assert!(packet((0, 0, 8), &[], &[0; 4]).is_err());
+  }
+  #[test]
+  fn sound_requires_an_active_session_consent_and_video() {
+    let mut pcm = vec![3; AUDIO_BYTES];
+    let mut off = PcSound::Off;
+    assert_eq!(off.copy("test", &mut pcm, true), 0);
+    let mut pending = PcSound::Pending;
+    assert_eq!(pending.copy("test", &mut pcm, false), 0);
+    // No session. Even with a picture the reader must never be opened.
+    assert_eq!(pending.copy("test", &mut pcm, true), -1);
+    assert!(matches!(pending, PcSound::Ended));
+    assert!(pcm.iter().all(|b| *b == 0));
+    assert_eq!(pending.copy("test", &mut pcm, true), -1);
+  }
+  #[test]
+  fn native_share_is_for_the_main_discord_document_only() {
+    for host in ["discord.com", "canary.discord.com", "ptb.discord.com"] {
+      let u = tauri::Url::parse(&format!("https://{host}/channels/@me")).unwrap();
+      assert!(trusted("main", &u));
+      assert!(!trusted("popup", &u));
+    }
+    for raw in [
+      "https://discord.com.invalid/",
+      "http://discord.com/",
+      "https://discord.com:1234/",
+      "https://discord.com@other.example/",
+    ] {
+      assert!(!trusted("main", &tauri::Url::parse(raw).unwrap()));
+    }
+  }
+  #[test]
+  fn bound_video_memory_and_requests() {
+    assert_eq!(capacity(3440, 1440), Ok(3440 * 1440 * 4));
+    assert_eq!(capacity(7680, 4320), Ok(7680 * 4320 * 4));
+    for (w, h) in [(0, 1), (12, -1), (16384, 16384), (i32::MAX, 1)] {
+      assert!(capacity(w, h).is_err());
+    }
+    let id = "79549fbc-ac78-4bc7-a80b-2f1e26308769";
+    assert!(valid_request(id, 120));
+    assert!(!valid_request(id, 0));
+    assert!(!valid_request("main", 30));
+  }
+}

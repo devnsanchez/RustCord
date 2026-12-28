@@ -1,0 +1,99 @@
+/* Only Dorion on Windows. The custom title bar, sidebars, chat surface,
+ * settings and popouts consume these variables. Never filter message content. */
+@media (forced-colors: none) {
+  html[data-dorion-platform="windows"],
+  html[data-dorion-platform="windows"] .theme-dark {
+    --dorion-frame: #141414;
+    --dorion-panel: #1d1d1d;
+    --dorion-surface: #222222;
+    --dorion-raised: #2a2a2a;
+    --dorion-line: #373737;
+    --dorion-outline: #abbaff;
+  }
+
+  html[data-dorion-platform="windows"].theme-light,
+  html[data-dorion-platform="windows"] .theme-light {
+    --dorion-frame: #ebebeb;
+    --dorion-panel: #f5f5f5;
+    --dorion-surface: #fff;
+    --dorion-raised: #f5f5f5;
+    --dorion-line: #dadada;
+    --dorion-outline: #424db8;
+  }
+
+  html[data-dorion-platform="windows"],
+  html[data-dorion-platform="windows"] :is(.theme-dark, .theme-light, #app-mount) {
+    --background-base-lowest: var(--dorion-frame) !important;
+    --background-base-lower: var(--dorion-panel) !important;
+    --background-base-low: var(--dorion-surface) !important;
+    --background-surface-high: var(--dorion-raised) !important;
+    --background-surface-higher: var(--dorion-raised) !important;
+    --background-surface-highest: var(--dorion-raised) !important;
+    --background-primary: var(--dorion-surface) !important;
+    --background-secondary: var(--dorion-panel) !important;
+    --background-secondary-alt: var(--dorion-frame) !important;
+    --background-tertiary: var(--dorion-frame) !important;
+    --background-floating: var(--dorion-panel) !important;
+    --background-accent: var(--dorion-line) !important;
+    --bg-base-tertiary: var(--dorion-frame) !important;
+    --bg-base-secondary: var(--dorion-panel) !important;
+    --bg-base-primary: var(--dorion-surface) !important;
+    --bg-overlay-app-frame: none !important;
+    --chat-background-default: var(--dorion-surface) !important;
+    --channeltextarea-background: var(--dorion-raised) !important;
+    --background-code: var(--dorion-panel) !important;
+    --input-background: var(--dorion-raised) !important;
+    --border-subtle: var(--dorion-line) !important;
+    --focus-primary: var(--dorion-outline) !important;
+  }
+}
+
+ul[data-list-id="guildsnav"]
+  div[class*="itemsContainer_"]
+  > div
+  > div[class*="listItem_"]:nth-last-child(2) {
+  display: none !important;
+}
+
+div[class*="userProfileOuter"] {
+  --custom-user-popout-outside-components-height: 30px;
+}
+
+div[class*="inlineMediaEmbed_"] div[class*="imageContainer_"] {
+  /*
+   * For some reason, the height will stay zero until we apply another height.
+   * Then, even if we remove the height property again, the height stays the same.
+   */
+  max-height: 450px;
+}
+
+/* Only the full Shelter bar has room for a wordmark. Keep the compact
+ * Discord controls and the draggable channel title untouched. */
+html[data-dorion-platform="windows"] div[class*="_dorion_topbar"]::before {
+  content: "RustCord";
+  align-self: center;
+  margin-right: auto;
+  padding-left: 26px;
+  background: url("../src-tauri/icons/icon.svg?inline") no-repeat left center / 20px;
+  font: 650 13px/24px "Segoe UI", sans-serif;
+  pointer-events: none;
+}
+
+html:not([data-dorion-platform='macos']) div[class^='base'] > div[class^='bar_'] {
+  z-index: 9999;
+  background-color: var(--background-base-lowest);
+}
+
+html,
+body,
+#app-mount {
+  /**
+   * Prevent viewport overscroll when pasting multiline text. #389
+   */
+  overflow: hidden !important;
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100vw !important;
+  height: 100vh !important;
+  overscroll-behavior: none !important;
+}

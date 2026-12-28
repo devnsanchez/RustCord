@@ -1,0 +1,48 @@
+import { strict as assert } from 'node:assert'
+import { test } from 'node:test'
+import { waitForElmEx } from '../src-tauri/injection/shared/wait_elm.ts'
+
+// No DOM or window is needed. A retained observer would keep its root alive.
+const active = new Set()
+globalThis.Node = { ELEMENT_NODE: 1 }
+globalThis.MutationObserver = class {
+  constructor(callback) { this.callback = callback }
+  observe() { active.add(this) }
+  disconnect() { active.delete(this) }
+}
+const root = { querySelector: () => null }
+const added = { nodeType: 1, matches: q => q === 'menu', ...root }
+
+test('a quiet tree releases all pending observers at the deadline', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const waits = Array.from({ length: 100 }, () =>
+    waitForElmEx(['missing', 'child'], { root, timeout: 10, callbackFn: () => assert.fail() }))
+  assert.equal(active.size, 100)
+  t.mock.timers.tick(20)
+  assert.equal(active.size, 0)
+  assert.ok((await Promise.all(waits)).every(result => result === root))
+})
+
+test('a match disconnects immediately even without a timeout', async () => {
+  for (const timeout of [undefined, 60000]) {
+    const matches = []
+    const result = waitForElmEx('menu', { root, timeout, callbackFn: node => matches.push(node) })
+    const [observer] = active
+    observer.callback([{ type: 'childList', addedNodes: [{ nodeType: 3 }, added, added] }])
+    assert.equal(await result, added)
+    assert.deepEqual(matches, [added])
+    assert.equal(active.size, 0)
+  }
+})
+
+test('a chained search only returns the parent actually found on timeout', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const result = waitForElmEx(['menu', 'item'], { root, timeout: 15 })
+  const [observer] = active
+  observer.callback([{ type: 'childList', addedNodes: [added] }])
+  await Promise.resolve()
+  assert.equal(active.size, 1)
+  t.mock.timers.tick(20)
+  assert.equal(await result, added)
+  assert.equal(active.size, 0)
+})

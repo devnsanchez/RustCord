@@ -1,0 +1,641 @@
+//! Windows Graphics Capture remains the default. Some Windows installations
+//! accept window items but reject a valid HMONITOR with E_INVALIDARG. Only
+//! that specific case uses the duplication interface of the selected output.
+//! No display is opened here until consent and the first frame request.
+use super::{
+  FrameRate, pixels,
+  sources::{Source, Target},
+  windows as wgc,
+};
+use ::windows::{
+  Graphics::SizeInt32,
+  Win32::{
+    Foundation::{
+      E_ACCESSDENIED, E_BOUNDS, E_FAIL, E_INVALIDARG, E_POINTER, HMODULE, RECT, RO_E_CLOSED,
+    },
+    Graphics::{
+      Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
+      Direct3D11::{
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+        D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11CreateDevice, ID3D11Device,
+        ID3D11DeviceContext, ID3D11Texture2D,
+      },
+      Dxgi::{
+        Common::{
+          DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_IDENTITY,
+          DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270,
+          DXGI_MODE_ROTATION_UNSPECIFIED,
+        },
+        CreateDXGIFactory1, DXGI_ERROR_ACCESS_DENIED, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_FOUND,
+        DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT,
+        DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTPUT_DESC, IDXGIAdapter, IDXGIFactory1, IDXGIOutput1,
+        IDXGIOutputDuplication, IDXGIResource,
+      },
+      Gdi::HMONITOR,
+    },
+  },
+  core::{Error, Interface, Result},
+};
+
+impl Target {
+  pub(super) fn size(&self) -> Result<SizeInt32> {
+    match self {
+      Self::Item(item) => item.Size(),
+      Self::Desktop(source) => {
+        let (_, _, bounds) = source.screen_details().ok_or(RO_E_CLOSED)?;
+        logical_size(bounds)
+      }
+    }
+  }
+}
+
+pub(super) enum Reader {
+  Item(wgc::Reader),
+  Desktop(Box<Desktop>),
+}
+
+impl Reader {
+  pub(super) fn new(target: Target, fps: FrameRate) -> Result<Self> {
+    match target {
+      Target::Item(item) => wgc::Reader::new(item, fps).map(Self::Item),
+      Target::Desktop(source) => Desktop::new(source)
+        .map(Box::new)
+        .map(Self::Desktop)
+        .map_err(classify),
+    }
+  }
+  pub(super) fn set_fps(&self, fps: FrameRate) {
+    // DXGI is polled directly at the worker's cadence.
+    if let Self::Item(reader) = self {
+      reader.set_fps(fps);
+    }
+  }
+  /// Resolve the actual size before the worker chooses a video/PCM split.
+  pub(super) fn prepare(&mut self) -> Result<SizeInt32> {
+    match self {
+      Self::Item(reader) => Ok(reader.size()),
+      Self::Desktop(reader) => reader.prepare().map_err(classify),
+    }
+  }
+  pub(super) fn read(&mut self, out: &mut [u8]) -> Result<Option<(u32, u32)>> {
+    match self {
+      Self::Item(reader) => reader.read(out),
+      Self::Desktop(reader) => reader.read(out).map_err(classify),
+    }
+  }
+}
+
+fn classify(err: Error) -> Error {
+  crate::log!("RustCord share duplication 0x{:08X}", err.code().0);
+  match err.code() {
+    DXGI_ERROR_ACCESS_LOST | DXGI_ERROR_SESSION_DISCONNECTED => RO_E_CLOSED.into(),
+    DXGI_ERROR_ACCESS_DENIED => E_ACCESSDENIED.into(),
+    _ => err,
+  }
+}
+
+fn logical_size(rect: RECT) -> Result<SizeInt32> {
+  let width = rect.right.checked_sub(rect.left).ok_or(E_BOUNDS)?;
+  let height = rect.bottom.checked_sub(rect.top).ok_or(E_BOUNDS)?;
+  super::capacity(width, height).map_err(|_| Error::from(E_BOUNDS))?;
+  Ok(SizeInt32 {
+    Width: width,
+    Height: height,
+  })
+}
+
+fn oriented_size(size: SizeInt32, rotation: DXGI_MODE_ROTATION) -> Result<SizeInt32> {
+  match rotation {
+    DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED | DXGI_MODE_ROTATION_ROTATE180 => {
+      Ok(size)
+    }
+    DXGI_MODE_ROTATION_ROTATE90 | DXGI_MODE_ROTATION_ROTATE270 => Ok(SizeInt32 {
+      Width: size.Height,
+      Height: size.Width,
+    }),
+    _ => Err(E_INVALIDARG.into()),
+  }
+}
+
+fn name(s: &[u16; 32]) -> &[u16] {
+  &s[..s.iter().position(|v| *v == 0).unwrap_or(s.len())]
+}
+
+// Never select the first output, a screen with the same resolution, or
+// another output after a disconnect. Verify only the chosen output's identity.
+fn belongs_to(desc: &DXGI_OUTPUT_DESC, handle: HMONITOR, device: &[u16; 32], bounds: RECT) -> bool {
+  desc.AttachedToDesktop.as_bool()
+    && !handle.0.is_null()
+    && desc.Monitor == handle
+    && !name(device).is_empty()
+    && name(&desc.DeviceName) == name(device)
+    && desc.DesktopCoordinates == bounds
+}
+
+fn find_output(factory: &IDXGIFactory1, source: &Source) -> Result<(IDXGIAdapter, IDXGIOutput1)> {
+  let (handle, device, bounds) = source.screen_details().ok_or(RO_E_CLOSED)?;
+  // SAFETY: factory and returned interfaces stay on the worker MTA. Only
+  // metadata is read here. This also handles displays on a secondary GPU.
+  unsafe {
+    for ai in 0..u32::MAX {
+      let adapter = match factory.EnumAdapters1(ai) {
+        Ok(a) => a,
+        Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+        Err(e) => return Err(e),
+      };
+      for oi in 0..u32::MAX {
+        let output = match adapter.EnumOutputs(oi) {
+          Ok(o) => o,
+          Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+          Err(e) => return Err(e),
+        };
+        if let Ok(desc) = output.GetDesc()
+          && belongs_to(&desc, handle, device, bounds)
+        {
+          return Ok((adapter.cast()?, output.cast()?));
+        }
+      }
+    }
+  }
+  Err(RO_E_CLOSED.into())
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Layout {
+  raw: SizeInt32,
+  display: SizeInt32,
+  format: DXGI_FORMAT,
+}
+
+impl Layout {
+  fn from_texture(desc: &D3D11_TEXTURE2D_DESC, rotation: DXGI_MODE_ROTATION) -> Result<Self> {
+    // DesktopCoordinates identifies the chosen output, not the storage
+    // resolution. A GPU may scale the surface independently of Windows.
+    let raw = SizeInt32 {
+      Width: desc.Width as i32,
+      Height: desc.Height as i32,
+    };
+    super::capacity(raw.Width, raw.Height).map_err(|_| Error::from(E_BOUNDS))?;
+    if desc.SampleDesc.Count != 1 || desc.ArraySize == 0 {
+      return Err(DXGI_ERROR_UNSUPPORTED.into());
+    }
+    pixels::pixel_bytes(desc.Format)?;
+    Ok(Self {
+      raw,
+      display: oriented_size(raw, rotation)?,
+      format: desc.Format,
+    })
+  }
+}
+
+struct Staging {
+  texture: ID3D11Texture2D,
+  layout: Layout,
+}
+
+pub(super) struct Desktop {
+  duplication: IDXGIOutputDuplication,
+  staging: Option<Staging>,
+  pending: bool,
+  context: ID3D11DeviceContext,
+  device: ID3D11Device,
+  factory: IDXGIFactory1,
+  output: IDXGIOutput1,
+  source: Source,
+  size: SizeInt32,
+  rotation: DXGI_MODE_ROTATION,
+  scratch: Vec<u8>,
+}
+
+impl Desktop {
+  fn new(source: Source) -> Result<Self> {
+    source.verify_screen()?;
+    let (_, _, bounds) = source.screen_details().ok_or(RO_E_CLOSED)?;
+    let size = logical_size(bounds)?;
+    // SAFETY: all DXGI and D3D objects are created and used exclusively by
+    // this worker. UNKNOWN is required with an explicit graphics adapter.
+    unsafe {
+      let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+      let (adapter, output) = find_output(&factory, &source)?;
+      let (mut device, mut context) = (None, None);
+      D3D11CreateDevice(
+        &adapter,
+        D3D_DRIVER_TYPE_UNKNOWN,
+        HMODULE::default(),
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        None,
+        D3D11_SDK_VERSION,
+        Some(&mut device),
+        None,
+        Some(&mut context),
+      )?;
+      let device = device.ok_or(E_POINTER)?;
+      let context = context.ok_or(E_POINTER)?;
+      source.verify_screen()?;
+      if !factory.IsCurrent().as_bool() {
+        return Err(RO_E_CLOSED.into());
+      }
+      let duplication = output.DuplicateOutput(&device)?;
+      let desc = duplication.GetDesc();
+      let rotation = desc.Rotation;
+      // Defer allocation until DXGI supplies an actual resource descriptor.
+      source.verify_screen()?;
+      let reader = Self {
+        duplication,
+        staging: None,
+        pending: false,
+        context,
+        device,
+        factory,
+        output,
+        source,
+        size,
+        rotation,
+        scratch: Vec::new(),
+      };
+      reader.verify()?;
+      Ok(reader)
+    }
+  }
+
+  fn verify(&self) -> Result<()> {
+    let (handle, device, bounds) = self.source.screen_details().ok_or(RO_E_CLOSED)?;
+    // SAFETY: no reacquisition or output substitution on topology change.
+    unsafe {
+      if !self.factory.IsCurrent().as_bool()
+        || !belongs_to(&self.output.GetDesc()?, handle, device, bounds)
+      {
+        return Err(RO_E_CLOSED.into());
+      }
+    }
+    Ok(())
+  }
+
+  fn prepare(&mut self) -> Result<SizeInt32> {
+    // A static screen is not required to deliver a second frame. Stage the
+    // first image once and keep it through any IPC buffer enlargement.
+    self.verify()?;
+    if self.pending {
+      return Ok(self.size);
+    }
+    let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+    let mut resource: Option<IDXGIResource> = None;
+    // SAFETY: the two output slots outlive the call. A frame is owned only
+    // after a successful acquisition, never on a timeout or access loss.
+    let next = unsafe {
+      self
+        .duplication
+        .AcquireNextFrame(0, &mut info, &mut resource)
+    };
+    match next {
+      Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(self.size),
+      Err(e) => return Err(e),
+      Ok(()) => (),
+    }
+    let frame = Frame(&self.duplication);
+    let texture: ID3D11Texture2D = resource.as_ref().ok_or(E_POINTER)?.cast()?;
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: a successful AcquireNextFrame pins this single BGRA surface.
+    unsafe { texture.GetDesc(&mut desc) };
+    let layout = Layout::from_texture(&desc, self.rotation)?;
+    if self.staging.as_ref().is_none_or(|s| s.layout != layout) {
+      let texture = wgc::staging_texture_for(&self.device, layout.raw, layout.format)?;
+      self.staging = Some(Staging { texture, layout });
+    }
+    let staging = self.staging.as_ref().ok_or(E_POINTER)?;
+    self.verify()?;
+    // SAFETY: both resources belong to this device. Subresource zero has the
+    // exact format/extent checked above, even with multiple mips or slices.
+    unsafe {
+      self
+        .context
+        .CopySubresourceRegion(&staging.texture, 0, 0, 0, 0, &texture, 0, None);
+    }
+    frame.release()?;
+    self.size = layout.display;
+    self.pending = true;
+    Ok(self.size)
+  }
+
+  fn read(&mut self, out: &mut [u8]) -> Result<Option<(u32, u32)>> {
+    if !self.pending {
+      return Ok(None);
+    }
+    let stage = self.staging.as_ref().ok_or(E_POINTER)?;
+    self.verify()?;
+    // SAFETY: Map synchronizes the staged copy. The RAII guard pairs each
+    // successful map with one unmap, including early exits.
+    unsafe {
+      let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+      self
+        .context
+        .Map(&stage.texture, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+      let mapping = Mapping(&self.context, &stage.texture);
+      self.device.GetDeviceRemovedReason()?;
+      copy_mapped(&mapped, stage.layout, self.rotation, out, &mut self.scratch)?;
+      drop(mapping);
+      self.device.GetDeviceRemovedReason()?;
+    }
+    self.pending = false;
+    Ok(Some((self.size.Width as u32, self.size.Height as u32)))
+  }
+}
+
+// SAFETY: caller keeps the staging texture mapped for read and supplies its
+// checked dimensions. Never treat potentially uninitialized pitch padding as
+// an initialized slice, even in the rotated case.
+unsafe fn copy_mapped(
+  mapped: &D3D11_MAPPED_SUBRESOURCE,
+  layout: Layout,
+  rotation: DXGI_MODE_ROTATION,
+  out: &mut [u8],
+  scratch: &mut Vec<u8>,
+) -> Result<()> {
+  let total =
+    super::capacity(layout.raw.Width, layout.raw.Height).map_err(|_| Error::from(E_BOUNDS))?;
+  let (width, height) = (layout.raw.Width as u32, layout.raw.Height as u32);
+  let out = out.get_mut(..total).ok_or(E_BOUNDS)?;
+  let pitch = mapped.RowPitch as usize;
+  let row = width as usize * 4;
+  let active = width as usize * pixels::pixel_bytes(layout.format)?;
+  if mapped.pData.is_null() || pitch < active || pitch > isize::MAX as usize / height as usize {
+    return Err(E_FAIL.into());
+  }
+  let base = mapped.pData.cast::<u8>();
+  if layout.format == DXGI_FORMAT_B8G8R8A8_UNORM && pitch == row {
+    // SAFETY: all bytes are active pixels in the contiguous mapping.
+    let src = unsafe { std::slice::from_raw_parts(base, total) };
+    return pixels::copy_bgra(src, row, width, height, rotation, out);
+  }
+  let rotate = !matches!(
+    rotation,
+    DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED
+  );
+  let dest = if rotate {
+    if scratch.len() != total {
+      scratch
+        .try_reserve_exact(total.saturating_sub(scratch.len()))
+        .map_err(|_| E_BOUNDS)?;
+      scratch.resize(total, 0);
+    }
+    scratch.as_mut_slice()
+  } else {
+    &mut *out
+  };
+  for (y, dest) in dest.chunks_exact_mut(row).enumerate() {
+    // SAFETY: checked row size and span. No padding or extra lines copied.
+    let src = unsafe { std::slice::from_raw_parts(base.add(y * pitch), active) };
+    pixels::convert_row(layout.format, src, dest)?;
+  }
+  if rotate {
+    pixels::copy_bgra(scratch, row, width, height, rotation, out)?;
+  }
+  Ok(())
+}
+
+struct Mapping<'a>(&'a ID3D11DeviceContext, &'a ID3D11Texture2D);
+impl Drop for Mapping<'_> {
+  fn drop(&mut self) {
+    // SAFETY: always paired with successful Map, on the same thread.
+    unsafe { self.0.Unmap(self.1, 0) };
+  }
+}
+struct Frame<'a>(&'a IDXGIOutputDuplication);
+impl Frame<'_> {
+  fn release(self) -> Result<()> {
+    // SAFETY: exactly one release even if it reports an output change.
+    let result = unsafe { self.0.ReleaseFrame() };
+    std::mem::forget(self);
+    result
+  }
+}
+impl Drop for Frame<'_> {
+  fn drop(&mut self) {
+    // SAFETY: only reached if copying a successfully acquired frame failed.
+    unsafe {
+      let _ = self.0.ReleaseFrame();
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use ::windows::core::BOOL;
+
+  #[test]
+  fn monitor_match_is_exact_even_with_two_identical_display_sizes() {
+    let bounds = RECT {
+      left: -1920,
+      top: 0,
+      right: 0,
+      bottom: 1080,
+    };
+    let monitor = HMONITOR(17usize as _);
+    let mut device = [0u16; 32];
+    device[0] = 65;
+    let original = DXGI_OUTPUT_DESC {
+      Monitor: monitor,
+      DeviceName: device,
+      DesktopCoordinates: bounds,
+      AttachedToDesktop: BOOL(1),
+      ..Default::default()
+    };
+    assert!(belongs_to(&original, monitor, &device, bounds));
+    let mut changed = original;
+    changed.Monitor = HMONITOR(18usize as _);
+    assert!(!belongs_to(&changed, monitor, &device, bounds));
+    changed = original;
+    changed.DeviceName[0] = 66;
+    assert!(!belongs_to(&changed, monitor, &device, bounds));
+    changed = original;
+    changed.AttachedToDesktop = BOOL(0);
+    assert!(!belongs_to(&changed, monitor, &device, bounds));
+    changed = original;
+    changed.DesktopCoordinates.left = 0;
+    assert!(!belongs_to(&changed, monitor, &device, bounds));
+    assert_eq!(
+      logical_size(bounds).unwrap(),
+      SizeInt32 {
+        Width: 1920,
+        Height: 1080
+      }
+    );
+    assert!(logical_size(RECT::default()).is_err());
+  }
+
+  fn texture(width: u32, height: u32) -> D3D11_TEXTURE2D_DESC {
+    let mut desc = D3D11_TEXTURE2D_DESC {
+      Width: width,
+      Height: height,
+      Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+      MipLevels: 1,
+      ArraySize: 1,
+      ..Default::default()
+    };
+    desc.SampleDesc.Count = 1;
+    desc
+  }
+
+  #[test]
+  fn physical_surface_sizes_are_independent_of_monitor_coordinates() {
+    // At 150% scaling the old 2560x1440 estimate was too small for 4K.
+    let budget = super::super::capacity(2560, 1440).unwrap();
+    let mut desc = texture(3840, 2160);
+    desc.MipLevels = 3;
+    desc.ArraySize = 2;
+    let layout = Layout::from_texture(&desc, DXGI_MODE_ROTATION_IDENTITY).unwrap();
+    assert_eq!(
+      layout.display,
+      SizeInt32 {
+        Width: 3840,
+        Height: 2160
+      }
+    );
+    assert!(super::super::capacity(layout.display.Width, layout.display.Height).unwrap() > budget);
+    let portrait = Layout::from_texture(&desc, DXGI_MODE_ROTATION_ROTATE270).unwrap();
+    assert_eq!(
+      portrait.display,
+      SizeInt32 {
+        Width: 2160,
+        Height: 3840
+      }
+    );
+    assert_eq!(portrait.raw, layout.raw);
+    let small = Layout::from_texture(&texture(1920, 1080), DXGI_MODE_ROTATION_IDENTITY).unwrap();
+    assert!(super::super::capacity(small.display.Width, small.display.Height).unwrap() < budget);
+  }
+
+  #[test]
+  fn unsupported_format_and_invalid_extent_are_distinct() {
+    let normal = DXGI_MODE_ROTATION_IDENTITY;
+    let mut desc = texture(1920, 1080);
+    desc.Format = DXGI_FORMAT(0);
+    assert_eq!(
+      Layout::from_texture(&desc, normal).unwrap_err().code(),
+      DXGI_ERROR_UNSUPPORTED
+    );
+    for dim in [0, 16385, u32::MAX] {
+      assert_eq!(
+        Layout::from_texture(&texture(dim, 8), normal)
+          .unwrap_err()
+          .code(),
+        E_BOUNDS
+      );
+    }
+    let mut desc = texture(1920, 1080);
+    desc.SampleDesc.Count = 4;
+    assert_eq!(
+      Layout::from_texture(&desc, normal).unwrap_err().code(),
+      DXGI_ERROR_UNSUPPORTED
+    );
+  }
+
+  #[test]
+  fn converted_surface_uses_input_pitch_and_fixed_output_pixel_size() {
+    use ::windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT;
+    let mut desc = texture(1, 2);
+    desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    let layout = Layout::from_texture(&desc, DXGI_MODE_ROTATION_IDENTITY).unwrap();
+    let mut rows = [
+      0x00, 0x3c, 0, 0, 0, 0, 0x00, 0x3c, 0xab, 0xcd, 0xef, 0xff, 0, 0, 0, 0, 0x00, 0x3c, 0x00,
+      0x3cu8,
+    ];
+    let mut mapping = D3D11_MAPPED_SUBRESOURCE {
+      pData: rows.as_mut_ptr().cast(),
+      RowPitch: 12,
+      DepthPitch: rows.len() as u32,
+    };
+    let mut out = [0xaa; 12];
+    let mut scratch = vec![];
+    // SAFETY: local fixture only. Last row ends immediately after its pixels.
+    unsafe {
+      copy_mapped(
+        &mapping,
+        layout,
+        DXGI_MODE_ROTATION_IDENTITY,
+        &mut out,
+        &mut scratch,
+      )
+      .unwrap();
+      assert_eq!(
+        out,
+        [0, 0, 255, 255, 255, 0, 0, 255, 0xaa, 0xaa, 0xaa, 0xaa]
+      );
+      mapping.RowPitch = 4;
+      assert!(
+        copy_mapped(
+          &mapping,
+          layout,
+          DXGI_MODE_ROTATION_IDENTITY,
+          &mut out,
+          &mut scratch
+        )
+        .is_err()
+      );
+    }
+  }
+
+  #[test]
+  fn mapped_synthetic_frame_matches_display_orientation_and_leaves_audio_untouched() {
+    let size = SizeInt32 {
+      Width: 2,
+      Height: 3,
+    };
+    let rotation = DXGI_MODE_ROTATION_ROTATE90;
+    assert_eq!(
+      oriented_size(size, rotation).unwrap(),
+      SizeInt32 {
+        Width: 3,
+        Height: 2
+      }
+    );
+    assert_eq!(
+      oriented_size(size, DXGI_MODE_ROTATION_IDENTITY).unwrap(),
+      size
+    );
+    assert!(oriented_size(size, DXGI_MODE_ROTATION(999)).is_err());
+    let layout = Layout {
+      raw: SizeInt32 {
+        Width: 3,
+        Height: 2,
+      },
+      display: size,
+      format: DXGI_FORMAT_B8G8R8A8_UNORM,
+    };
+    let mut scratch = Vec::new();
+    for pitch in [12, 16] {
+      let mut pixels = vec![0xff; pitch * 2];
+      for i in 0..6 {
+        let start = (i / 3) * pitch + (i % 3) * 4;
+        pixels[start..start + 4].fill((i + 1) as u8);
+      }
+      let mut out = [0x88; 28];
+      let mut mapping = D3D11_MAPPED_SUBRESOURCE {
+        pData: pixels.as_mut_ptr().cast(),
+        RowPitch: pitch as u32,
+        DepthPitch: pixels.len() as u32,
+      };
+      // SAFETY: only the local vector above, no capture, device or monitor.
+      unsafe {
+        copy_mapped(&mapping, layout, rotation, &mut out, &mut scratch).unwrap();
+        assert_eq!(out[..24], [4, 1, 5, 2, 6, 3].map(|b| [b; 4]).concat());
+        copy_mapped(
+          &mapping,
+          layout,
+          DXGI_MODE_ROTATION_IDENTITY,
+          &mut out,
+          &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(out[..24], [1, 2, 3, 4, 5, 6].map(|b| [b; 4]).concat());
+        assert_eq!(out[24..], [0x88; 4]);
+        let old = out;
+        assert!(copy_mapped(&mapping, layout, rotation, &mut out[..23], &mut scratch).is_err());
+        mapping.RowPitch = 11;
+        assert!(copy_mapped(&mapping, layout, rotation, &mut out, &mut scratch).is_err());
+        assert_eq!(out, old);
+      }
+    }
+  }
+}

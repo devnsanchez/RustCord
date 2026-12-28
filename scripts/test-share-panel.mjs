@@ -1,0 +1,43 @@
+// Offline integration contracts. The actual controls are also painted on a
+// synthetic in-memory bitmap by Rust tests in screen/options.rs.
+import { strict as assert } from 'node:assert'
+import { readFileSync } from 'node:fs'
+import { test } from 'node:test'
+const read = path => readFileSync(new URL('../' + path, import.meta.url), 'utf8')
+const panel = read('src-tauri/src/screen/options.rs')
+const paint = read('src-tauri/src/screen/paint.rs')
+const share = read('src-tauri/src/screen/mod.rs')
+const sources = read('src-tauri/src/screen/sources.rs')
+
+test('native private selection is independent of the WebView2 renderer and Windows async picker', () => {
+  assert.doesNotMatch(share + panel, /PickSingleItemAsync|GraphicsCapturePicker|GetResults\(/)
+  assert.doesNotMatch(panel, /CreateCoreWebView|NavigateToString|WebMessageReceived|picker\.html|requestAnimationFrame|WebView2Controller|SetForegroundWindow|MoveFocus|SetFocus/)
+  assert.match(panel, /DialogBoxIndirectParamW\(/)
+  assert.match(panel, /WM_DRAWITEM/)
+  assert.match(panel, /role: Role/)
+  assert.match(panel, /Some\(owner\)/)
+  assert.match(panel, /run_on_main_thread/)
+  assert.match(panel, /LBS_OWNERDRAWFIXED/)
+  assert.doesNotMatch(panel, /LBS_SORT|WS_CAPTION|[Nn]itro/)
+  const consent = share.indexOf('options::choose(')
+  const claim = share.indexOf('advance(id, Phase::Selected)')
+  assert.ok(consent >= 0 && claim > consent && claim < share.indexOf('.open()?'))
+  assert.match(sources, /CreateForMonitor/)
+  assert.match(sources, /CreateForWindow/)
+  assert.doesNotMatch(sources, /tauri::command|serde::Serialize/)
+})
+
+test('the native dialog matches the dark and light RustCord theme tokens', () => {
+  const keys = ['frame', 'panel', 'surface', 'raised', 'line', 'outline']
+  const css = read('src/extra.css')
+  const cssValues = key => Array.from(css.matchAll(new RegExp('--dorion-' + key + ':\\s*#([0-9a-f]{3,6})','g')), match =>
+    match[1].length === 3 ? [...match[1]].map(c => c+c).join('') : match[1])
+  for (const key of keys) {
+    const colors = cssValues(key).slice(0,2)
+    assert.equal(colors.length,2)
+    for (const value of colors) assert.ok(paint.includes(key + ': rgb(0x' + value + ')'), key + ' #' + value)
+  }
+  for(const label of ['Écrans','Applications','Résolution','Images par seconde (IPS)','Partager le son du PC','Annuler','Partager']) {
+    assert.ok(panel.includes('"' + label + '"'),label)
+  }
+})

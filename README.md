@@ -1,0 +1,41 @@
+# RustCord
+
+[Installer RustCord pour Windows x64](https://github.com/devnsanchez/RustCord/releases/latest) · [Bibliothèque RustApps](https://github.com/devnsanchez/RustApps/releases/latest)
+
+RustCord ouvre Discord Web dans une application Windows. Les menus en français, les réglages vidéo et le sélecteur de partage sont inclus dans le client. Aucune extension française ni application de partage à installer séparément.
+
+## Installation et mise à jour
+
+1. Terminer l’appel ou le partage et quitter l’ancien client depuis son icône près de l’horloge.
+2. Choisir **Installer** dans RustApps ou exécuter le programme d’installation Windows de la dernière publication. Windows 10 ou 11 x64 et une connexion Internet sont nécessaires. Le programme utilise Microsoft Edge WebView2 et propose son installation silencieuse si le composant manque.
+3. Dans les paramètres de RustCord, ouvrir **Mises à jour → Mettre à jour**. Cette commande existe aussi dans la zone de notification. RustApps fournit l’assistant de mise à jour RustPilot. Sans cet assistant, utiliser le lien GitHub. Lorsque le contrôle automatique est activé, RustCord ne propose que les versions plus récentes.
+4. Après confirmation, RustPilot attend la fin de l’activité avant de remplacer le client. Si la session Discord reste impossible à vérifier, quitter normalement le client. Le redémarrage charge aussi la version disponible de Discord Web. La commande **Vérifier Discord** compare la version web chargée à la version publiée sur le canal stable.
+
+Les profils, les comptes et les préférences restent dans leurs emplacements précédents. L’identifiant historique de notification et le protocole de connexion sont conservés pour les mises à niveau. Les composants de rendu, d’accessibilité et de sécurité de Microsoft WebView2 utilisent leurs propres processus. La distribution de RustCord ne nécessite aucun compagnon permanent.
+
+## Réglages vidéo pendant un partage
+
+Avec Vencord et son extension WebScreenShare activés, choisissez une source dans le sélecteur de RustCord. Pendant le partage natif, ouvrez **Régler la vidéo** ou utilisez **Ctrl + Maj + F8** pour modifier la résolution ou la fréquence sans relancer le partage. Le son reste sur la même piste. La cible de capture peut différer de la qualité reçue, selon le débit disponible et les limites de Discord.
+
+## Construire
+
+Installer Git, Rust stable pour Windows MSVC, les outils de compilation Visual Studio C++, Node 24, pnpm dans la version indiquée par package.json et PowerShell 7. Depuis la racine du dépôt, exécuter les commandes suivantes.
+
+~~~powershell
+pnpm install --frozen-lockfile
+./packaging/Prepare-Shelter.ps1
+npm run build:js
+node --test "scripts/test-*.mjs" "src-tauri/injection/rustcord/test-*.cjs"
+./packaging/Test-Installer.ps1
+$env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=/builder"
+cargo test --manifest-path src-tauri/Cargo.toml --release --locked
+cargo build --manifest-path src-tauri/Cargo.toml --release --locked
+./packaging/Check-Privacy.ps1 src-tauri/target/release/RustCord.exe
+./packaging/Build-Installer.ps1
+~~~
+
+Le dossier de sortie est `dist`. Le programme NSIS accepte `/S` et n’ouvre aucune session. Il ne faut publier que le paquet vérifié. Chaque version modifie les numéros dans package.json, src-tauri/Cargo.toml, src-tauri/Cargo.lock et src-tauri/tauri.conf.json. La [construction Windows](.github/workflows/windows-update.yml) vérifie et diffuse la révision courante de main. Les sources du menu sont dans [injection/rustcord](src-tauri/injection/rustcord).
+
+## Crédits
+
+Version modifiée de [Dorion](https://github.com/SpikeHD/Dorion), sous [GNU GPL version 3](LICENSE). Voir [les modifications et mentions tierces](NOTICE.md).

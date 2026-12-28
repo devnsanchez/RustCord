@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 256 256" fill="none">
+  <title>RustCord</title>
+  <defs>
+    <linearGradient id="rc-blue" x1="52" y1="0" x2="195" y2="256" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#7380ff"/>
+      <stop offset=".48" stop-color="#5865f2"/>
+      <stop offset="1" stop-color="#4743d6"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="248" height="248" rx="66" fill="url(#rc-blue)"/>
+  <path fill="white" d="M66 70Q84 60 105 57L111 69Q128 67 145 69L151 57Q172 60 190 70C213 103 222 136 220 165Q202 184 173 193L161 175Q173 171 184 164L180 160C150 175 106 175 76 160L72 164Q83 171 95 175L83 193Q54 184 36 165C34 136 43 103 66 70Z"/>
+  <g fill="#5560ed">
+    <ellipse cx="76" cy="127" rx="13" ry="16"/>
+    <ellipse cx="180" cy="127" rx="13" ry="16"/>
+    <path fill-rule="evenodd" d="M103 153V92H130C146 92 155 100 155 113Q155 126 143 131L158 153H138L125 134H120V153ZM120 106V121H129Q138 121 138 113.5Q138 106 129 106Z"/>
+  </g>
+</svg>

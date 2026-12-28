@@ -1,0 +1,109 @@
+name: Paquet Windows
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - 'README.md'
+permissions:
+  contents: read
+concurrency:
+  group: rustcord-windows
+  cancel-in-progress: true
+
+jobs:
+  package:
+    if: github.repository == 'devnsanchez/RustCord' && github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 75
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Isoler les chemins Cargo et Tauri
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Tauri embeds CARGO_MANIFEST_DIR verbatim. Keep it independent of the
+          # checkout and user profile, even for crates outside rustc path remapping.
+          $root = Join-Path ([IO.Path]::GetPathRoot($env:RUNNER_TEMP)) 'rustcord-build'
+          if (Test-Path -LiteralPath $root) { throw 'Répertoire de travail occupé.' }
+          [void][IO.Directory]::CreateDirectory($root)
+          $source = Join-Path $root 'client'
+          $snapshot = Join-Path $root 'sources.zip'
+          git archive --format zip --output $snapshot HEAD
+          if ($LASTEXITCODE) { throw 'Export Git impossible.' }
+          [IO.Compression.ZipFile]::ExtractToDirectory($snapshot,$source)
+          "RUSTCORD_BUILD=$source" >> $env:GITHUB_ENV
+          "CARGO_HOME=$root\cargo" >> $env:GITHUB_ENV
+      - name: Préparer les dépendances
+        run: |
+          Set-Location -LiteralPath $env:RUSTCORD_BUILD
+          $ErrorActionPreference = 'Stop'
+          $package = Get-Content -Raw package.json | ConvertFrom-Json
+          $version = $package.version
+          if ($version -notmatch '^\d+\.\d+\.\d+$' -or
+              (Get-Content -Raw src-tauri/tauri.conf.json | ConvertFrom-Json).version -ne $version) { throw 'Version invalide.' }
+          "VERSION=$version" >> $env:GITHUB_ENV
+          npm install -g $package.packageManager
+          if ($LASTEXITCODE) { throw 'pnpm indisponible.' }
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE) { throw 'Installation des dépendances impossible.' }
+          ./packaging/Prepare-Shelter.ps1
+      - name: Vérifier les menus, les ressources et la migration
+        run: |
+          Set-Location -LiteralPath $env:RUSTCORD_BUILD
+          npm run build:js
+          if ($LASTEXITCODE) { throw 'Compilation du client impossible.' }
+          node --test "scripts/test-*.mjs" "src-tauri/injection/rustcord/test-*.cjs"
+          if ($LASTEXITCODE) { throw 'Tests du client en échec.' }
+          ./packaging/Test-Installer.ps1
+      - name: Compiler et tester le client
+        env:
+          GIT_HASH: ${{ github.sha }}
+        run: |
+          Set-Location -LiteralPath $env:RUSTCORD_BUILD
+          $ErrorActionPreference = 'Stop'
+          $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=/builder --remap-path-prefix=$env:RUSTCORD_BUILD=/src --remap-path-prefix=$env:CARGO_HOME=/cargo"
+          rustup default stable
+          if ($LASTEXITCODE) { throw 'Rust indisponible.' }
+          cargo test --release --locked --manifest-path src-tauri/Cargo.toml
+          if ($LASTEXITCODE) { throw 'Tests Rust en échec.' }
+          cargo build --release --locked --manifest-path src-tauri/Cargo.toml
+          if ($LASTEXITCODE) { throw 'Compilation en échec.' }
+          ./packaging/Check-Privacy.ps1 src-tauri/target/release/RustCord.exe
+          ./packaging/Build-Installer.ps1
+          $asset = "dist/RustPilot-dorion-$env:VERSION-windows-x64-setup.exe"
+          if (!(Test-Path -LiteralPath $asset -PathType Leaf)) { throw 'Installateur absent.' }
+          7z x $asset "-o$env:RUNNER_TEMP/RustCordPayload" -y | Out-Null
+          if ($LASTEXITCODE) { throw 'Extraction impossible.' }
+          $files = @(Get-ChildItem "$env:RUNNER_TEMP/RustCordPayload" -Recurse -File)
+          foreach ($check in @('src-tauri/target/release/RustCord.exe','src-tauri/icons/icon.ico','packaging/Install.ps1','src-tauri/extension/manifest.json')) {
+            $found = @($files | Where-Object Name -eq (Split-Path -Leaf $check))
+            if ($found.Count -ne 1 -or (Get-FileHash $check).Hash -ne (Get-FileHash $found[0].FullName).Hash) {
+              throw "Contenu incorrect pour $check"
+            }
+          }
+          "ASSET=$asset" >> $env:GITHUB_ENV
+      - name: Publier la révision validée
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          Set-Location -LiteralPath $env:RUSTCORD_BUILD
+          $head = gh api "repos/$env:GITHUB_REPOSITORY/commits/main" --jq .sha
+          if ($LASTEXITCODE) { throw 'Révision inconnue.' }
+          if ($head -ne $env:GITHUB_SHA) { Write-Host 'Révision remplacée.'; exit 0 }
+          $tag = "windows-$env:GITHUB_SHA"
+          $hash = (Get-FileHash $env:ASSET).Hash.ToLowerInvariant()
+          $notes = "RustCord pour Windows x64, menus en français et partage vidéo intégrés. Source sous GPL-3.0 incluse dans cette publication. SHA-256 $hash"
+          gh release create $tag $env:ASSET --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --latest --title "RustCord $env:VERSION · Windows x64" --notes $notes
+          if ($LASTEXITCODE) { throw 'Publication interrompue.' }
