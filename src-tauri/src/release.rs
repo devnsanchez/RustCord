@@ -46,7 +46,10 @@ fn launch(startup: bool) -> bool {
     .args(["update", "dorion"])
     .stdin(Stdio::null())
     .creation_flags(0x0800_0000);
-  cmd.env_remove("RUSTPILOT_UPDATE_STARTUP");
+  cmd
+    .env_remove("RUSTPILOT_UPDATE_STARTUP")
+    .env_remove("RUSTPILOT_BATCH_V1")
+    .env_remove("RUSTPILOT_CLOSED_ONLY");
   if startup {
     cmd.env("RUSTPILOT_UPDATE_STARTUP", "1");
   }
@@ -106,11 +109,20 @@ fn requested() -> bool {
 }
 
 #[cfg(windows)]
-pub fn start(win: &Window, automatic: bool) {
-  let _ = STARTED.set(seconds());
-  if automatic {
-    std::thread::spawn(|| launch(true));
+pub fn start(win: &Window) {
+  if STARTED.set(seconds()).is_err() {
+    return;
   }
+  // The WebView may be suspended in the tray. Check the current preference
+  // in the native client, separately from the close-request watchdog.
+  let _ = std::thread::Builder::new()
+    .name("rustcord-update-check".into())
+    .spawn(|| loop {
+      if crate::config::get_config().update_notify.unwrap_or(true) {
+        launch(true);
+      }
+      std::thread::sleep(Duration::from_secs(6 * 60 * 60));
+    });
   let handle = win.app_handle().clone();
   std::thread::spawn(move || {
     loop {

@@ -439,7 +439,7 @@ fn main() {
       }
       tauri::WindowEvent::CloseRequested { api, .. } => {
         // Just hide the window if the config calls for it
-        if get_config().sys_tray.unwrap_or(false) {
+        if functionality::window::close_to_tray(window.label(), get_config().sys_tray) {
           // https://github.com/tauri-apps/tauri/issues/3084#issuecomment-1477675840
           #[cfg(target_os = "macos")]
           tauri::AppHandle::<crate::Runtime>::hide(window.app_handle()).unwrap_or_default();
@@ -447,8 +447,6 @@ fn main() {
           #[cfg(not(target_os = "macos"))]
           if let Some(win) = window.get_webview_window(window.label()) {
             functionality::window::hide_to_tray(&win);
-          } else {
-            window.hide().unwrap_or_default();
           }
           api.prevent_close();
         }
@@ -493,7 +491,7 @@ fn main() {
         .transparent(
           config.blur.unwrap_or("none".to_string()) != "none"
         )
-        .background_color(tauri::window::Color(20, 20, 20, 255))
+        .background_color(tauri::window::Color(17, 20, 25, 255))
         .zoom_hotkeys_enabled(false)
         .browser_extensions_enabled(true);
 
@@ -543,7 +541,7 @@ fn main() {
             .data_directory(data_dir())
             .browser_extensions_enabled(true)
             .title("RustCord · Fenêtre détachée")
-            .background_color(tauri::window::Color(20, 20, 20, 255))
+            .background_color(tauri::window::Color(17, 20, 25, 255))
             .window_features(features);
 
           if !popout_init.is_empty() {
@@ -624,7 +622,7 @@ fn main() {
 
       setup_autostart(app);
       #[cfg(windows)]
-      release::start(&win, get_config().update_notify.unwrap_or(true));
+      release::start(&win);
 
       Ok(())
     })

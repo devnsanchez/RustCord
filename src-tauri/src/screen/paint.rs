@@ -45,41 +45,41 @@ struct Palette {
   surface: COLORREF,
   raised: COLORREF,
   line: COLORREF,
-  outline: COLORREF,
+  accent: COLORREF,
+  selected: COLORREF,
   ink: COLORREF,
   muted: COLORREF,
   inverse: COLORREF,
-  hover: COLORREF,
 }
 
 impl Palette {
-  // Keep the first six tokens in sync with src/extra.css.
+  // Selected controls mix 12% accent over the panel, as in src/extra.css.
   fn new(light: bool) -> Self {
     if light {
       Self {
-        frame: rgb(0xebebeb),
-        panel: rgb(0xf5f5f5),
+        frame: rgb(0xf2f5f8),
+        panel: rgb(0xffffff),
         surface: rgb(0xffffff),
-        raised: rgb(0xf5f5f5),
-        line: rgb(0xdadada),
-        outline: rgb(0x424db8),
-        ink: rgb(0x222222),
-        muted: rgb(0x575757),
+        raised: rgb(0xe6ebf0),
+        line: rgb(0xd3dae0),
+        accent: rgb(0x185a8d),
+        selected: rgb(0xe3ebf1),
+        ink: rgb(0x18222c),
+        muted: rgb(0x505f6f),
         inverse: rgb(0xffffff),
-        hover: rgb(0xe6e6e6),
       }
     } else {
       Self {
-        frame: rgb(0x141414),
-        panel: rgb(0x1d1d1d),
-        surface: rgb(0x222222),
-        raised: rgb(0x2a2a2a),
-        line: rgb(0x373737),
-        outline: rgb(0xabbaff),
-        ink: rgb(0xf5f5f5),
-        muted: rgb(0xb7b7b7),
-        inverse: rgb(0x191919),
-        hover: rgb(0x343434),
+        frame: rgb(0x111419),
+        panel: rgb(0x191d23),
+        surface: rgb(0x191d23),
+        raised: rgb(0x242a32),
+        line: rgb(0x303740),
+        accent: rgb(0x92c8f6),
+        selected: rgb(0x28323c),
+        ink: rgb(0xf2f5f8),
+        muted: rgb(0xaab5c2),
+        inverse: rgb(0x101b25),
       }
     }
   }
@@ -291,13 +291,13 @@ impl Row<'_> {
     let hot = !disabled && state & (ODS_HOTLIGHT.0 | ODS_SELECTED.0) != 0;
     let ink = if disabled { c.muted } else { c.ink };
     let active = selected && !disabled;
-    let edge = if active { c.outline } else { c.line };
+    let edge = if active { c.accent } else { c.line };
     let fill = if disabled {
       c.frame
     } else if active {
-      c.raised
+      c.selected
     } else if hot {
-      c.hover
+      c.raised
     } else {
       c.surface
     };
@@ -341,7 +341,7 @@ impl Row<'_> {
             right,
             bottom: top + size,
           };
-          self.round(radio, size, if active { c.outline } else { c.muted });
+          self.round(radio, size, if active { c.accent } else { c.muted });
           let ring = if active { px(5) } else { px(2) };
           self.round(inset(radio, ring, ring), size, fill);
           lines.right -= size + px(10);
@@ -367,7 +367,7 @@ impl Row<'_> {
             rail,
             size,
             if active {
-              c.outline
+              c.accent
             } else if disabled {
               c.line
             } else {
@@ -431,7 +431,7 @@ impl Row<'_> {
           } else if hot {
             c.ink
           } else {
-            c.outline
+            c.accent
           },
         );
         self.text(
@@ -445,7 +445,7 @@ impl Row<'_> {
       }
       Role::Cancel | Role::Close => {
         if hot {
-          self.round(r, px(8), c.hover);
+          self.round(r, px(8), c.raised);
         }
         if role == Role::Close {
           self.text(r, "×", 24, false, if hot { ink } else { c.muted }, true);
@@ -484,24 +484,24 @@ mod tests {
     for (light, expected) in [
       (
         false,
-        [0x141414, 0x1d1d1d, 0x222222, 0x2a2a2a, 0x373737, 0xabbaff],
+        [0x111419, 0x191d23, 0x191d23, 0x242a32, 0x303740, 0x92c8f6],
       ),
       (
         true,
-        [0xebebeb, 0xf5f5f5, 0xffffff, 0xf5f5f5, 0xdadada, 0x424db8],
+        [0xf2f5f8, 0xffffff, 0xffffff, 0xe6ebf0, 0xd3dae0, 0x185a8d],
       ),
     ] {
       let c = Palette::new(light);
       assert_eq!(
-        [c.frame, c.panel, c.surface, c.raised, c.line, c.outline],
+        [c.frame, c.panel, c.surface, c.raised, c.line, c.accent],
         expected.map(rgb)
       );
       for (text, bg) in [
         (c.ink, c.panel),
         (c.muted, c.surface),
         (c.muted, c.raised),
-        (c.muted, c.hover),
-        (c.inverse, c.outline),
+        (c.muted, c.selected),
+        (c.inverse, c.accent),
         (c.muted, c.line),
       ] {
         let (x, y) = (luminance(text), luminance(bg));

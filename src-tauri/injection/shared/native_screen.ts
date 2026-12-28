@@ -200,8 +200,8 @@ export function nativeScreen(browser: Window = window) {
       indicator.setAttribute('aria-label', 'Partage d’écran')
       indicator.style.cssText = 'position:fixed;right:16px;bottom:min(88px,25vh);z-index:10000;' +
         'display:flex;align-items:center;gap:12px;padding:5px 5px 5px 12px;max-width:calc(100vw - 32px);' +
-        'border-radius:10px;border:1px solid var(--dorion-line,#373737);pointer-events:auto;' +
-        'background:var(--dorion-panel,#1d1d1d)!important;color:var(--dorion-outline,#e5e5e5);' +
+        'border-radius:10px;border:1px solid var(--dorion-line,#303740);pointer-events:auto;' +
+        'background:var(--dorion-panel,#191d23)!important;color:var(--dorion-ink,#f2f5f8);' +
         'box-shadow:0 3px 12px #0003;font:600 13px/18px var(--font-primary,"Segoe UI",sans-serif)'
       const status = doc.createElement('button')
       status.type = 'button'
@@ -219,7 +219,7 @@ export function nativeScreen(browser: Window = window) {
       stopButton.textContent = 'Arrêter'
       stopButton.setAttribute('aria-label', 'Arrêter le partage d’écran')
       stopButton.style.cssText = 'border:0;border-radius:6px;padding:5px 10px;cursor:pointer;font:inherit;' +
-        'background:var(--dorion-outline,#e5e5e5)!important;color:var(--dorion-panel,#1d1d1d)'
+        'background:var(--dorion-accent,#92c8f6)!important;color:var(--dorion-on,#101b25)'
       stopButton.onclick = endShare
       indicator.append(status, stopButton)
       doc.body.append(indicator)

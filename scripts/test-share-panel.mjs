@@ -28,7 +28,7 @@ test('native private selection is independent of the WebView2 renderer and Windo
 })
 
 test('the native dialog matches the dark and light RustCord theme tokens', () => {
-  const keys = ['frame', 'panel', 'surface', 'raised', 'line', 'outline']
+  const keys = ['frame', 'panel', 'surface', 'raised', 'line', 'accent', 'ink', 'muted']
   const css = read('src/extra.css')
   const cssValues = key => Array.from(css.matchAll(new RegExp('--dorion-' + key + ':\\s*#([0-9a-f]{3,6})','g')), match =>
     match[1].length === 3 ? [...match[1]].map(c => c+c).join('') : match[1])
@@ -37,6 +37,13 @@ test('the native dialog matches the dark and light RustCord theme tokens', () =>
     assert.equal(colors.length,2)
     for (const value of colors) assert.ok(paint.includes(key + ': rgb(0x' + value + ')'), key + ' #' + value)
   }
+  const menus = read('src-tauri/injection/rustcord/menus.js')
+  for (const key of ['accent', 'ink', 'muted', 'raised', 'line', 'outline', 'on', 'panel']) {
+    assert.ok(menus.includes('var(--dorion-' + key + ','), key)
+  }
+  assert.deepEqual(cssValues('outline'), ['c8e5ff', '114574'])
+  assert.deepEqual(cssValues('accent'), ['92c8f6', '185a8d'])
+  assert.ok(css.includes(':not([data-rustcord-custom])'))
   for(const label of ['Écrans','Applications','Résolution','Images par seconde (IPS)','Partager le son du PC','Annuler','Partager']) {
     assert.ok(panel.includes('"' + label + '"'),label)
   }

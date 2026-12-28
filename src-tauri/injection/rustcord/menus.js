@@ -205,15 +205,15 @@
         style.dataset.menusFr = "style";
         style.textContent = `
 [data-menus-fr] {
-    --mf-panel: #1d1d1d;
-    --mf-text: #f5f5f5;
-    --mf-muted: #b5b5b5;
-    --mf-line: #373737;
-    --mf-accent: #abbaff;
-    --mf-focus: #abbaff;
+    --mf-panel: var(--dorion-panel, #191d23);
+    --mf-text: var(--dorion-ink, #f2f5f8);
+    --mf-muted: var(--dorion-muted, #aab5c2);
+    --mf-line: var(--dorion-line, #303740);
+    --mf-accent: var(--dorion-accent, #92c8f6);
+    --mf-focus: var(--dorion-outline, #c8e5ff);
     --mf-danger: #ff9d9f;
-    --mf-on: #1b1b1b;
-    --mf-raised: color-mix(in srgb, var(--mf-text) 6%, var(--mf-panel));
+    --mf-on: var(--dorion-on, #101b25);
+    --mf-raised: var(--dorion-raised, #242a32);
     --mf-choice: color-mix(in srgb, var(--mf-accent) 12%, var(--mf-panel));
     --mf-hover: color-mix(in srgb, var(--mf-text) 9%, var(--mf-panel));
     font: 400 14px/20px "Segoe UI Variable Text", "Segoe UI", sans-serif;
@@ -223,14 +223,15 @@
     overflow-wrap: anywhere;
 }
 .theme-light [data-menus-fr], [data-menus-fr].theme-light {
-    --mf-panel: #fff;
-    --mf-text: #222;
-    --mf-muted: #5f5f5f;
-    --mf-line: #dadada;
-    --mf-accent: #424db8;
-    --mf-focus: #424db8;
+    --mf-panel: var(--dorion-panel, #fff);
+    --mf-text: var(--dorion-ink, #18222c);
+    --mf-muted: var(--dorion-muted, #505f6f);
+    --mf-line: var(--dorion-line, #d3dae0);
+    --mf-accent: var(--dorion-accent, #185a8d);
+    --mf-focus: var(--dorion-outline, #114574);
     --mf-danger: #a11d34;
-    --mf-on: #fff;
+    --mf-on: var(--dorion-on, #fff);
+    --mf-raised: var(--dorion-raised, #e6ebf0);
 }
 dialog[data-menus-fr=qualite] {
     position: fixed; inset: 0; margin: auto; width: min(394px, 94vw);

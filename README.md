@@ -8,10 +8,18 @@ RustCord ouvre Discord Web dans une application Windows. Les menus en français,
 
 1. Terminer l’appel ou le partage et quitter l’ancien client depuis son icône près de l’horloge.
 2. Choisir **Installer** dans RustApps ou exécuter le programme d’installation Windows de la dernière publication. Windows 10 ou 11 x64 et une connexion Internet sont nécessaires. Le programme utilise Microsoft Edge WebView2 et propose son installation silencieuse si le composant manque.
-3. Dans les paramètres de RustCord, ouvrir **Mises à jour → Mettre à jour**. Cette commande existe aussi dans la zone de notification. RustApps fournit l’assistant de mise à jour RustPilot. Sans cet assistant, utiliser le lien GitHub. Lorsque le contrôle automatique est activé, RustCord ne propose que les versions plus récentes.
+3. Dans les paramètres de RustCord, ouvrir **Mises à jour → Mettre à jour**. Cette commande existe aussi dans la zone de notification. RustApps fournit l’assistant de mise à jour RustPilot. Sans cet assistant, utiliser le lien GitHub. Si **Me prévenir des mises à jour** est activé, RustPilot vérifie les publications GitHub au lancement puis toutes les six heures, même dans la zone de notification. Seule une nouvelle version stable de RustCord déclenche une proposition.
 4. Après confirmation, RustPilot attend la fin de l’activité avant de remplacer le client. Si la session Discord reste impossible à vérifier, quitter normalement le client. Le redémarrage charge aussi la version disponible de Discord Web. La commande **Vérifier Discord** compare la version web chargée à la version publiée sur le canal stable.
 
 Les profils, les comptes et les préférences restent dans leurs emplacements précédents. L’identifiant historique de notification et le protocole de connexion sont conservés pour les mises à niveau. Les composants de rendu, d’accessibilité et de sécurité de Microsoft WebView2 utilisent leurs propres processus. La distribution de RustCord ne nécessite aucun compagnon permanent.
+
+## Fenêtre et démarrage
+
+Les fenêtres, le sélecteur de partage et les menus intégrés utilisent la palette commune de RustApps en mode sombre ou clair. Les thèmes personnalisés de Discord gardent leurs propres couleurs.
+
+Dans **Paramètres de RustCord → Fenêtre**, l’option **Fermer dans la zone de notification** laisse le client actif. Depuis l’icône près de l’horloge, choisissez **Ouvrir RustCord** ou **Quitter RustCord**. Si l’icône est indisponible, la fenêtre reste accessible dans la barre des tâches. Les fenêtres détachées se ferment normalement.
+
+Dans **Démarrage**, l’option **Démarrer avec Windows** est indépendante du comportement de la croix. **Démarrer en mode réduit** s’applique à l’ouverture de session.
 
 ## Réglages vidéo pendant un partage
 

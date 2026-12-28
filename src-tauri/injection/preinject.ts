@@ -69,6 +69,10 @@ window.Dorion = {
   // The host merges defaults and serializes the validated config.
   window.__DORION_CONFIG__ = JSON.parse(await invoke('read_config_file'))
 
+  // Keep the user's selected themes in charge of the Discord shell.
+  document.documentElement.toggleAttribute('data-rustcord-custom',
+    window.__DORION_CONFIG__.themes?.some((name: string) => name && name !== 'none') ?? false)
+
   const debug = !window.__DORION_CONFIG__.client_plugins
   const INJECTED_PLUGIN_OPTIONS = {
     isVisible: debug,

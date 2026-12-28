@@ -42,7 +42,19 @@ pub fn set_decorations(win: tauri::WebviewWindow<crate::Runtime>, enable: bool) 
   }
 }
 
+// The tray only reopens the main window. Detached calls must still close.
+pub fn close_to_tray(label: &str, enabled: Option<bool>) -> bool {
+  label == "main" && enabled.unwrap_or(false)
+}
+
 pub fn hide_to_tray(win: &tauri::WebviewWindow<crate::Runtime>) {
+  #[cfg(windows)]
+  if win.app_handle().tray_by_id("main").is_none() {
+    // Safe mode and failed tray creation must never leave a hidden client.
+    let _ = win.show();
+    let _ = win.minimize();
+    return;
+  }
   if win.hide().is_ok() {
     #[cfg(target_os = "windows")]
     crate::window::background::set(win, true);
@@ -57,7 +69,7 @@ pub fn close(win: tauri::WebviewWindow<crate::Runtime>) {
   app.save_window_state(StateFlags::all()).unwrap_or_default();
 
   // Ensure we minimize to tray if the config calls for it
-  if get_config().sys_tray.unwrap_or(false) {
+  if close_to_tray(win.label(), get_config().sys_tray) {
     hide_to_tray(&win);
   } else {
     win.close().unwrap_or_default();
@@ -78,4 +90,29 @@ pub fn setup_autostart(app: &mut tauri::App<crate::Runtime>) {
     "Autolaunch enabled: {}",
     autostart_manager.is_enabled().unwrap_or_default()
   );
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::config::Config;
+
+  #[test]
+  fn independent_windows_preferences_survive_config_roundtrip() {
+    for tray in [false, true] {
+      for startup in [false, true] {
+        for notify in [false, true] {
+          let mut config = Config::default();
+          config.sys_tray = Some(tray);
+          config.open_on_startup = Some(startup);
+          config.update_notify = Some(notify);
+          let saved = Config::from_str(serde_json::to_string(&config).unwrap()).unwrap();
+          assert_eq!(close_to_tray("main", saved.sys_tray), tray);
+          assert!(!close_to_tray("popout-1", saved.sys_tray));
+          assert_eq!(saved.open_on_startup, Some(startup));
+          assert_eq!(saved.update_notify, Some(notify));
+        }
+      }
+    }
+  }
 }
