@@ -99,6 +99,15 @@ function Install-WebView {
     $worker = Start-Process -FilePath $setup -ArgumentList '/silent','/install' -WindowStyle Hidden -PassThru -Wait
     if (!(Test-WebView)) { throw "Microsoft WebView2 indisponible ($($worker.ExitCode))." }
 }
+function Import-NotificationIdentity([string]$Source) {
+    # NSIS also extracts a native plug-in named System.dll into the working
+    # directory. Windows PowerShell must reference the loaded .NET assembly.
+    if ($PSVersionTable.PSEdition -eq 'Desktop') {
+        Add-Type -Path $Source -ReferencedAssemblies ([System.ComponentModel.Component].Assembly.Location)
+    } else {
+        Add-Type -Path $Source
+    }
+}
 function Update-NotificationName {
     $key = "Software\Classes\AppUserModelId\$appId"
     $iconPath = Join-Path $base 'icons\icon.ico'
@@ -206,7 +215,7 @@ try {
     if ($install) {
         $payload = [Diagnostics.FileVersionInfo]::GetVersionInfo("$PSScriptRoot\RustCord.exe")
         if ($payload.ProductVersion -cne $Version -or $payload.ProductName -cne 'RustCord') { throw 'Version du client incorrecte.' }
-        Add-Type -Path "$PSScriptRoot\NotificationIdentity.cs"
+        Import-NotificationIdentity "$PSScriptRoot\NotificationIdentity.cs"
         Install-WebView
     }
     if (Get-Process -Name RustCord,Dorion,DorionBandeau,RustCordBandeau -ErrorAction SilentlyContinue) { throw 'Quittez RustCord et le compagnon de partage avant de continuer.' }

@@ -1,7 +1,7 @@
 [package]
 name = "Dorion"
 default-run = "RustCord"
-version = "7.1.6"
+version = "7.1.7"
 description = "RustCord · Client Discord pour Windows"
 authors = ["SpikeHD"]
 license = "GPL-3.0-only"

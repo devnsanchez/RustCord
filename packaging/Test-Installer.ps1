@@ -26,6 +26,32 @@ $legacy = Join-Path $programs 'Dorion.lnk'
 $pin = Join-Path $root 'RustCord.lnk'
 $temp = Join-Path $root 'temp.lnk'
 try {
+    # Reproduce NSIS's working directory in a fresh Windows PowerShell 5.1
+    # process. The fixture is plain text, never an executable library.
+    $loader = $ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Import-NotificationIdentity'},$true)
+    if (!$loader) { throw 'Notification loader missing.' }
+    $fixture = Join-Path $root 'System.dll'
+    $source = Join-Path $root 'NotificationIdentity.cs'
+    $probe = Join-Path $root 'load.ps1'
+    try {
+        [IO.File]::WriteAllText($fixture,'Placeholder for the NSIS plug-in')
+        [IO.File]::Copy("$PSScriptRoot\NotificationIdentity.cs",$source)
+        $check = @'
+$ErrorActionPreference = 'Stop'
+if (![IO.File]::Exists([IO.Path]::Combine([Environment]::CurrentDirectory,'System.dll'))) { throw 'Wrong working directory.' }
+Import-NotificationIdentity "$PSScriptRoot\NotificationIdentity.cs"
+if (![RustCordNotificationIdentity].IsPublic) { throw 'Notification helper unavailable.' }
+'@
+        [IO.File]::WriteAllText($probe, $loader.Extent.Text + [Environment]::NewLine + $check)
+        Push-Location -LiteralPath $root
+        try {
+            & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -File $probe
+            if ($LASTEXITCODE) { throw 'PowerShell failed to compile the notification helper beside System.dll.' }
+        } finally { Pop-Location }
+        'NSIS System.dll collision test passed.'
+    } finally {
+        foreach ($file in @($probe,$source,$fixture)) { [IO.File]::Delete($file) }
+    }
     foreach ($line in @($old,('"'+$old+'" --startup'),('"'+$exe+'" "%1"'))) {
         if (!(Test-ClientCommand $line)) { throw 'Known path not recognised.' }
     }
