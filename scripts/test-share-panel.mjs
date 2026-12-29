@@ -44,7 +44,7 @@ test('the native dialog matches the dark and light RustCord theme tokens', () =>
   assert.deepEqual(cssValues('outline'), ['c8e5ff', '114574'])
   assert.deepEqual(cssValues('accent'), ['92c8f6', '185a8d'])
   assert.ok(css.includes(':not([data-rustcord-custom])'))
-  for(const label of ['Écrans','Applications','Résolution','Images par seconde (IPS)','Partager le son du PC','Exclure les voix Discord','Annuler','Partager']) {
+  for(const label of ['Écrans','Applications','Résolution','Images par seconde (IPS)','Partager le son','Uniquement cette application','Exclure les voix Discord','Annuler','Partager']) {
     assert.ok(panel.includes('"' + label + '"'),label)
   }
 })
