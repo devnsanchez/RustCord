@@ -15,6 +15,7 @@ $approved = 'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\
 $arp = 'Software\Microsoft\Windows\CurrentVersion\Uninstall'
 $entry = "$arp\RustCord"
 $protocol = 'Software\Classes\discord'
+$appId = 'com.spikehd.dorion'
 $user = [Microsoft.Win32.Registry]::CurrentUser
 $undo = [Collections.Stack]::new()
 $token = [Guid]::NewGuid().ToString('N')
@@ -98,9 +99,53 @@ function Install-WebView {
     $worker = Start-Process -FilePath $setup -ArgumentList '/silent','/install' -WindowStyle Hidden -PassThru -Wait
     if (!(Test-WebView)) { throw "Microsoft WebView2 indisponible ($($worker.ExitCode))." }
 }
+function Update-NotificationName {
+    $key = "Software\Classes\AppUserModelId\$appId"
+    $iconPath = Join-Path $base 'icons\icon.ico'
+    $sub = $user.OpenSubKey($key)
+    try {
+        $name = $icon = $null
+        if ($sub) {
+            $name = $sub.GetValue('DisplayName',$null,'DoNotExpandEnvironmentNames')
+            $icon = $sub.GetValue('IconUri',$null,'DoNotExpandEnvironmentNames')
+        }
+        if ($install) {
+            if ($null -ne $name -and $name -notin @('','Dorion','RustCord')) { return }
+            if ($name -cne 'RustCord' -or $sub.GetValueKind('DisplayName') -ne 'ExpandString') {
+                Set-Field $key 'DisplayName' 'RustCord' 'ExpandString'
+            }
+            if ($null -eq $icon -or $icon -ceq '' -or
+                ($icon -eq $iconPath -and $sub.GetValueKind('IconUri') -ne 'ExpandString')) {
+                Set-Field $key 'IconUri' $iconPath 'ExpandString'
+            }
+        } elseif ($name -ceq 'RustCord') {
+            if ($icon -eq $iconPath) { Set-Field $key 'IconUri' $null }
+            Set-Field $key 'DisplayName' $null
+        }
+    } finally { if ($sub) { $sub.Dispose() } }
+}
+function Publish-Shortcut($Shell, [string]$Temp, [string]$Destination, [string]$Source) {
+    try {
+        if ($Source) { [IO.File]::Copy($Source,$Temp) }
+        $link = $Shell.CreateShortcut($Temp)
+        $link.TargetPath = $exe
+        $link.IconLocation = "$exe,0"
+        $link.WorkingDirectory = $base
+        $link.Description = 'RustCord'
+        $link.Save()
+        if ($Destination -eq (Join-Path $programs 'RustCord.lnk')) {
+            [RustCordNotificationIdentity]::Bind($Temp)
+            if ([RustCordNotificationIdentity]::Read($Temp) -cne $appId) {
+                throw 'Identite de notification RustCord incorrecte.'
+            }
+        }
+        Set-Payload $Destination $Temp
+    } finally { [IO.File]::Delete($Temp) }
+}
 function Update-Shortcuts {
     $shell = New-Object -ComObject WScript.Shell
     $dest = Join-Path $programs 'RustCord.lnk'
+    $temp = Join-Path $PSScriptRoot "$token.lnk"
     $created = $false
     $pinned = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar'
     $desktop = [Environment]::GetFolderPath('DesktopDirectory','DoNotVerify')
@@ -117,30 +162,13 @@ function Update-Shortcuts {
             if (!$install) { Set-Payload $path; continue }
             $new = Join-Path $folder 'RustCord.lnk'
             if ($path -ne $new -and [IO.File]::Exists($new) -and $shell.CreateShortcut($new).TargetPath -notin @($old,$exe)) { throw 'Raccourci protege.' }
-            $temp = Join-Path $PSScriptRoot "$token.lnk"
-            [IO.File]::Copy($path,$temp,$true)
-            $link = $shell.CreateShortcut($temp)
-            $link.TargetPath = $exe
-            $link.IconLocation = "$exe,0"
-            $link.WorkingDirectory = $base
-            $link.Description = 'RustCord'
-            $link.Save()
-            Set-Payload $new $temp
+            if ($new -ne $dest -or !$created) { Publish-Shortcut $shell $temp $new $path }
             if ($new -ne $path) { Set-Payload $path }
-            [IO.File]::Delete($temp)
             if ($new -eq $dest) { $created = $true }
         }
     }
     if ($install -and !$created) {
-        $temp = Join-Path $PSScriptRoot "$token.lnk"
-        $link = $shell.CreateShortcut($temp)
-        $link.TargetPath = $exe
-        $link.IconLocation = "$exe,0"
-        $link.WorkingDirectory = $base
-        $link.Description = 'RustCord'
-        $link.Save()
-        Set-Payload $dest $temp
-        [IO.File]::Delete($temp)
+        Publish-Shortcut $shell $temp $dest
     }
     if ($install) {
         $startup = [Environment]::GetFolderPath('Startup','DoNotVerify')
@@ -178,6 +206,7 @@ try {
     if ($install) {
         $payload = [Diagnostics.FileVersionInfo]::GetVersionInfo("$PSScriptRoot\RustCord.exe")
         if ($payload.ProductVersion -cne $Version -or $payload.ProductName -cne 'RustCord') { throw 'Version du client incorrecte.' }
+        Add-Type -Path "$PSScriptRoot\NotificationIdentity.cs"
         Install-WebView
     }
     if (Get-Process -Name RustCord,Dorion,DorionBandeau,RustCordBandeau -ErrorAction SilentlyContinue) { throw 'Quittez RustCord et le compagnon de partage avant de continuer.' }
@@ -189,6 +218,7 @@ try {
         Set-Payload (Join-Path $base $rel) $source
     }
     Update-Shortcuts
+    Update-NotificationName
     $legacy = Get-Field $run 'Dorion'
     if ($install -and (Test-ClientCommand $legacy)) {
         $approvedBytes = Get-Field $approved 'Dorion'

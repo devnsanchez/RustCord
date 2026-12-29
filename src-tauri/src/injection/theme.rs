@@ -6,13 +6,12 @@ use crate::{
   util::paths::{get_theme_dir, is_plain_name},
 };
 
-fn theme_is_enabled(name: String) -> bool {
-  let config = get_config();
-  config.themes.unwrap_or_default().contains(&name)
-}
-
 #[tauri::command]
-pub fn get_themes() -> Result<String, String> {
+pub fn get_themes(localize: Option<bool>) -> Result<String, String> {
+  let enabled = get_config().themes.unwrap_or_default();
+  if !enabled.iter().any(|name| name.ends_with(".css")) {
+    return Ok(String::new());
+  }
   let themes = get_theme_dir();
   let mut all_contents = String::new();
 
@@ -25,7 +24,7 @@ pub fn get_themes() -> Result<String, String> {
       .filter(|name| name != "cache" && name != ".ds_store")
       .unwrap_or_default();
 
-    if file_name.ends_with(".css") && theme_is_enabled(file_name) {
+    if file_name.ends_with(".css") && enabled.contains(&file_name) {
       all_contents.push_str(
         fs::read_to_string(entry.path())
           .unwrap_or_default()
@@ -34,6 +33,12 @@ pub fn get_themes() -> Result<String, String> {
     }
   }
 
+  #[cfg(target_os = "windows")]
+  if localize.unwrap_or(false) {
+    return Ok(crate::processors::css_preprocess::order_imports(all_contents));
+  }
+  #[cfg(not(target_os = "windows"))]
+  let _ = localize;
   Ok(all_contents)
 }
 

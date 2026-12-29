@@ -193,6 +193,16 @@ struct Staging {
   layout: Layout,
 }
 
+// DXGI can report a hardware pointer update without a new desktop bitmap.
+// Only skip an unambiguous duplicate after a complete image was staged.
+fn pointer_only(info: &DXGI_OUTDUPL_FRAME_INFO) -> bool {
+  info.LastMouseUpdateTime != 0
+    && info.LastPresentTime == 0
+    && info.AccumulatedFrames == 0
+    && info.TotalMetadataBufferSize == 0
+    && !info.ProtectedContentMaskedOut.as_bool()
+}
+
 pub(super) struct Desktop {
   duplication: IDXGIOutputDuplication,
   staging: Option<Staging>,
@@ -301,6 +311,11 @@ impl Desktop {
     if self.staging.as_ref().is_none_or(|s| s.layout != layout) {
       let texture = wgc::staging_texture_for(&self.device, layout.raw, layout.format)?;
       self.staging = Some(Staging { texture, layout });
+    } else if pointer_only(&info) {
+      // The PCM reader, periodic refresh and live quality changes still run.
+      self.verify()?;
+      frame.release()?;
+      return Ok(self.size);
     }
     let staging = self.staging.as_ref().ok_or(E_POINTER)?;
     self.verify()?;
@@ -422,6 +437,24 @@ impl Drop for Frame<'_> {
 mod tests {
   use super::*;
   use ::windows::core::BOOL;
+
+  #[test]
+  fn skip_only_metadata_updates_with_no_new_desktop_pixels() {
+    let update = DXGI_OUTDUPL_FRAME_INFO {
+      LastMouseUpdateTime: 123,
+      ..Default::default()
+    };
+    assert!(pointer_only(&update));
+    for info in [
+      DXGI_OUTDUPL_FRAME_INFO::default(),
+      DXGI_OUTDUPL_FRAME_INFO { LastPresentTime: 123, ..update },
+      DXGI_OUTDUPL_FRAME_INFO { AccumulatedFrames: 1, ..update },
+      DXGI_OUTDUPL_FRAME_INFO { TotalMetadataBufferSize: 64, ..update },
+      DXGI_OUTDUPL_FRAME_INFO { ProtectedContentMaskedOut: BOOL(1), ..update },
+    ] {
+      assert!(!pointer_only(&info));
+    }
+  }
 
   #[test]
   fn monitor_match_is_exact_even_with_two_identical_display_sizes() {

@@ -122,7 +122,11 @@ function fixture({ autoBuffer = true, cancellation = false, audio = false, denie
     }}
   }
   return {
-    browser, calls, writes, timers, send, writer, closed, generators,
+    browser, calls, writes, timers, send, writer, closed, generators, released,
+    remap: (data, id = 'test-id') => listener?.({
+      additionalData: { rustcordScreen: id, rustcordResize: true },
+      getBuffer() { assert.equal(id, 'test-id'); return data }
+    }),
     audioWrites, audioWriter, audioClosed,
     tick: ms => {
       const [id, {fn}] = [...timers].find(([, timer]) => ms === undefined || timer.ms === ms)
@@ -136,14 +140,14 @@ function fixture({ autoBuffer = true, cancellation = false, audio = false, denie
     get track() { return track },
     frame: dimensions => request.resolve(dimensions),
     fail: (reason = 'private native error') => request.reject(reason),
-    verify(release = true) {
+    verify(release = true, extra = []) {
       assert.equal(calls.filter(([cmd]) => cmd === 'rustcord_screen_stop').length, 1)
       assert.equal(Generator.prototype.stop, originalStop)
       assert.equal(track.readyState, 'ended')
       assert.equal(timers.size, 0)
       assert.equal(listener, undefined)
       assert.equal(pagehide, undefined)
-      assert.deepEqual(released, release ? [buffer] : [])
+      assert.deepEqual(released, release ? [buffer, ...extra] : [])
       assert.ok(new Uint8Array(buffer, 0, videoBytes).every(x => x === 27))
       assert.ok(generators.every(t => t.readyState === 'ended'))
       assert.ok(audioWrites.every(a => a.closed))
@@ -340,6 +344,82 @@ test('a window can outgrow the first buffer between selection and the first fram
   assert.equal(f.calls.at(-1)[1].raw,true)
   stream.getVideoTracks()[0].stop()
   f.verify()
+})
+
+test('growth keeps the shared path, PCM and quality change for either IPC delivery order', async () => {
+  for (const eventFirst of [true, false]) {
+    const f = fixture({audio:true, choice:{resolution:0,fps:60,sound:true,shared:true}})
+    const opening = f.launch({sound:true})
+    await flush()
+    f.frame([8,4,0])
+    const stream = await opening
+    const change = stream.rustcordVideo.set(720,30)
+    const bytes = new Uint8Array(16*8*4 + 192000)
+    bytes.fill(91, 0, 16*8*4)
+    bytes.fill(17, 16*8*4)
+    f.remap(bytes.buffer, 'another-share')
+    if (eventFirst) f.remap(bytes.buffer)
+    f.frame([0,0,0,bytes.length])
+    await flush()
+    if (!eventFirst) {
+      assert.equal(f.released.length, 0)
+      f.remap(bytes.buffer)
+      await flush()
+    }
+    assert.equal(f.released.length, 1)
+    assert.equal(f.calls.at(-1)[1].raw, false)
+    assert.equal(f.calls.at(-1)[1].fps, 30)
+    f.frame([16,8,1920])
+    await change
+    assert.equal(f.audioWrites.length, 1)
+    assert.ok(f.audioWrites[0].init.data.every(v => v === 17))
+    assert.equal(f.writes[1].init.codedWidth, 16)
+    assert.equal(stream.rustcordVideo.get().fps, 30)
+    await flush()
+    assert.equal(f.calls.at(-1)[1].raw, false)
+    assert.equal(f.calls.filter(([cmd]) => cmd === 'rustcord_screen_pick').length, 1)
+    f.track.stop()
+    f.verify(true, [bytes.buffer])
+  }
+})
+
+test('resize before first picture survives timeout, wrong length, late delivery and cancellation', async () => {
+  for (const scenario of ['lost', 'wrong', 'cancel']) {
+    const f = fixture({choice:{resolution:0,fps:60,sound:false,shared:true}})
+    const opening = f.launch()
+    await flush()
+    const bytes = new Uint8Array(16*8*4)
+    const extra = []
+    if (scenario === 'wrong') {
+      extra.push(new ArrayBuffer(bytes.length - 4))
+      f.remap(extra[0])
+    }
+    f.frame([0,0,0,bytes.length])
+    await flush()
+    if (scenario === 'cancel') {
+      f.hide()
+      await assert.rejects(opening, {name:'NotReadableError'})
+      await flush()
+      f.verify()
+      continue
+    }
+    if (scenario === 'lost') {
+      f.tick(500)
+      await flush()
+      extra.push(bytes.buffer)
+      f.remap(bytes.buffer)
+    }
+    assert.equal(f.calls.at(-1)[1].raw, true)
+    const packet = new Uint8Array(12 + bytes.length)
+    new Int32Array(packet.buffer,0,3).set([16,8,0])
+    packet.fill(91,12)
+    f.frame(packet.buffer)
+    const stream = await opening
+    assert.equal(stream.rustcordVideo.get().width, 16)
+    assert.equal(f.calls.filter(([cmd]) => cmd === 'rustcord_screen_pick').length, 1)
+    f.track.stop()
+    f.verify(true, extra)
+  }
 })
 
 test('refused WebView memory uses private pixels without another picker', async () => {

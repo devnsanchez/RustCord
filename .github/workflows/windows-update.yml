@@ -87,7 +87,7 @@ jobs:
           7z x $asset "-o$env:RUNNER_TEMP/RustCordPayload" -y | Out-Null
           if ($LASTEXITCODE) { throw 'Extraction impossible.' }
           $files = @(Get-ChildItem "$env:RUNNER_TEMP/RustCordPayload" -Recurse -File)
-          foreach ($check in @('src-tauri/target/release/RustCord.exe','src-tauri/icons/icon.ico','packaging/Install.ps1','src-tauri/extension/manifest.json')) {
+          foreach ($check in @('src-tauri/target/release/RustCord.exe','src-tauri/icons/icon.ico','packaging/Install.ps1','packaging/NotificationIdentity.cs','src-tauri/extension/manifest.json')) {
             $found = @($files | Where-Object Name -eq (Split-Path -Leaf $check))
             if ($found.Count -ne 1 -or (Get-FileHash $check).Hash -ne (Get-FileHash $found[0].FullName).Hash) {
               throw "Contenu incorrect pour $check"

@@ -1,6 +1,7 @@
 use regex::Regex;
 use std::fs;
 
+#[cfg(not(target_os = "windows"))]
 use crate::log;
 #[cfg(not(target_os = "windows"))]
 use crate::util::http::blocking_client;
@@ -193,17 +194,24 @@ pub fn localize_imports(
   css: String,
   _name: String,
 ) -> String {
-  log!(
-    "Windows no longer requires CSS imports to be localized, but it does require import shuffling!"
-  );
+  order_imports(css)
+}
 
-  // We do still need to shuffle the @import statements to all be at the top
+#[cfg(target_os = "windows")]
+pub(crate) fn order_imports(css: String) -> String {
+  if !css.contains("@import url(") {
+    return css;
+  }
+  // Keep the existing order and URL normalization for the public command
+  // and for the combined Windows theme load.
   let mut new_css = css.clone();
   let mut seen_imports: Vec<String> = vec![];
 
-  let reg = Regex::new(r#"@import url\((?:"|'|)(?:|.+?)\/\/(.+?)(?:"|'|)\);"#).unwrap();
+  static IMPORTS: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+    Regex::new(r#"@import url\((?:"|'|)(?:|.+?)\/\/(.+?)(?:"|'|)\);"#).unwrap()
+  });
 
-  for groups in reg.captures_iter(css.as_str()) {
+  for groups in IMPORTS.captures_iter(css.as_str()) {
     let full_import = groups.get(0).unwrap().as_str();
     let url = groups.get(1).unwrap().as_str().replace(['\'', '\"'], "");
 
@@ -331,4 +339,22 @@ pub fn localize_images(win: tauri::WebviewWindow<crate::Runtime>, css: String) -
   }
 
   new_css
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+  use super::order_imports;
+
+  #[test]
+  fn plain_styles_keep_their_buffer_and_imports_keep_their_precedence() {
+    let style = String::from("body{color:red}");
+    let address = style.as_ptr();
+    let result = order_imports(style);
+    assert_eq!(result, "body{color:red}");
+    assert_eq!(result.as_ptr(), address);
+    let first = "@import url(\"https://example.test/first.css\");";
+    let second = "@import url(\"https://example.test/next.css\");";
+    let css = format!("body{{}}{first}\n{second}\n{first}");
+    assert_eq!(order_imports(css), format!("{second}\n{first}\nbody{{}}\n\n"));
+  }
 }

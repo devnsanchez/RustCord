@@ -4,7 +4,6 @@ use std::{
   sync::atomic::{AtomicUsize, Ordering},
 };
 
-use include_flate::flate;
 use tauri::{
   AppHandle, Emitter, Manager,
   image::Image,
@@ -65,18 +64,6 @@ fn sync_screen_actions() {
   });
 }
 
-#[cfg(target_os = "macos")]
-flate!(static DEFAULT: [u8] from "./icons/tray/macos.png");
-#[cfg(not(target_os = "macos"))]
-flate!(static DEFAULT: [u8] from "./icons/32x32.png");
-flate!(static UNREAD: [u8] from "./icons/tray/unread.png");
-flate!(static CONNECTED: [u8] from "./icons/tray/connected.png");
-flate!(static MUTED: [u8] from "./icons/tray/muted.png");
-flate!(static DEAFENED: [u8] from "./icons/tray/deafened.png");
-flate!(static SPEAKING: [u8] from "./icons/tray/speaking.png");
-flate!(static VIDEO: [u8] from "./icons/tray/video.png");
-flate!(static STREAMING: [u8] from "./icons/tray/streaming.png");
-
 pub enum TrayIcon {
   Default,
   Unread,
@@ -89,17 +76,22 @@ pub enum TrayIcon {
 }
 
 impl TrayIcon {
-  pub fn image(&self) -> Result<Image<'_>, tauri::Error> {
-    match self {
-      TrayIcon::Default => Image::from_bytes(&DEFAULT),
-      TrayIcon::Unread => Image::from_bytes(&UNREAD),
-      TrayIcon::Connected => Image::from_bytes(&CONNECTED),
-      TrayIcon::Muted => Image::from_bytes(&MUTED),
-      TrayIcon::Deafened => Image::from_bytes(&DEAFENED),
-      TrayIcon::Speaking => Image::from_bytes(&SPEAKING),
-      TrayIcon::Video => Image::from_bytes(&VIDEO),
-      TrayIcon::Streaming => Image::from_bytes(&STREAMING),
-    }
+  pub fn image(&self) -> Result<Image<'static>, tauri::Error> {
+    // Embed 32x32 RGBA pixels once at build time. Voice transitions no
+    // longer decode PNGs on the UI thread. Keep the 512x512 Mac PNG small.
+    Ok(match self {
+      #[cfg(target_os = "macos")]
+      TrayIcon::Default => Image::from_bytes(include_bytes!("../../icons/tray/macos.png"))?,
+      #[cfg(not(target_os = "macos"))]
+      TrayIcon::Default => tauri::include_image!("icons/32x32.png"),
+      TrayIcon::Unread => tauri::include_image!("icons/tray/unread.png"),
+      TrayIcon::Connected => tauri::include_image!("icons/tray/connected.png"),
+      TrayIcon::Muted => tauri::include_image!("icons/tray/muted.png"),
+      TrayIcon::Deafened => tauri::include_image!("icons/tray/deafened.png"),
+      TrayIcon::Speaking => tauri::include_image!("icons/tray/speaking.png"),
+      TrayIcon::Video => tauri::include_image!("icons/tray/video.png"),
+      TrayIcon::Streaming => tauri::include_image!("icons/tray/streaming.png"),
+    })
   }
 
   pub fn get_usize(&self) -> usize {
@@ -214,7 +206,7 @@ pub fn create_tray(app: &AppHandle<crate::Runtime>) -> Result<(), tauri::Error> 
   let menu = menu.id("main").build()?;
 
   TrayIconBuilder::with_id("main")
-    .icon(Image::from_bytes(&DEFAULT)?)
+    .icon(TrayIcon::Default.image()?)
     .tooltip("RustCord")
     .menu(&menu)
     .on_menu_event(move |app, event| match event.id().as_ref() {
@@ -305,4 +297,29 @@ pub fn create_tray(app: &AppHandle<crate::Runtime>) -> Result<(), tauri::Error> 
 #[cfg(target_os = "macos")]
 pub fn get_tray(app: &AppHandle<crate::Runtime>) -> Option<tauri::tray::TrayIcon<crate::Runtime>> {
   app.tray_by_id("main")
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn embedded_tray_pixels_match_the_original_pngs() {
+    let pngs: [&[u8]; 8] = [
+      include_bytes!("../../icons/32x32.png"),
+      include_bytes!("../../icons/tray/unread.png"),
+      include_bytes!("../../icons/tray/connected.png"),
+      include_bytes!("../../icons/tray/muted.png"),
+      include_bytes!("../../icons/tray/deafened.png"),
+      include_bytes!("../../icons/tray/speaking.png"),
+      include_bytes!("../../icons/tray/video.png"),
+      include_bytes!("../../icons/tray/streaming.png"),
+    ];
+    for (state, png) in pngs.into_iter().enumerate() {
+      let icon = TrayIcon::from_usize(state).image().unwrap();
+      let original = Image::from_bytes(png).unwrap();
+      assert_eq!((icon.width(), icon.height()), (32, 32));
+      assert_eq!(icon.rgba(), original.rgba(), "tray state {state}");
+    }
+  }
 }

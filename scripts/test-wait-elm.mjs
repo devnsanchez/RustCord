@@ -46,3 +46,31 @@ test('a chained search only returns the parent actually found on timeout', async
   assert.equal(await result, added)
   assert.equal(active.size, 0)
 })
+
+test('a direct-child search stops reading the live collection at the first match', async () => {
+  const children = [added, null]
+  Object.defineProperty(children, '1', { get() { assert.fail('read past the first match') } })
+  assert.equal(await waitForElmEx('>menu', { root: { children } }), added)
+})
+
+test('waiting for direct children never searches the subtrees of sibling panels', async () => {
+  const parent = { children: [] }
+  const panel = { nodeType: 1, matches: () => false, querySelector: () => assert.fail('subtree scan') }
+  const result = waitForElmEx('>menu', { root: parent })
+  const [observer] = active
+  observer.callback([{ target: parent, addedNodes: [...Array(1000).fill(panel), added] }])
+  assert.equal(await result, added)
+  assert.equal(active.size, 0)
+})
+
+test('mixed searches distinguish direct children from nested alternatives', async () => {
+  const parent = { ...root, children: [] }
+  const result = waitForElmEx([['>menu', 'item']], { root: parent })
+  const [observer] = active
+  observer.callback([{ target: root, addedNodes: [added] }])
+  assert.equal(active.size, 1)
+  const item = { ...added, matches: q => q === 'item' }
+  observer.callback([{ target: root, addedNodes: [item] }])
+  assert.equal(await result, item)
+  assert.equal(active.size, 0)
+})

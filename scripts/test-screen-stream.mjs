@@ -59,6 +59,80 @@ test('synthetic Windows buffer produces a readable WebRTC video track', {
   } finally { await browser.close() }
 })
 
+test('a generated track survives two shared buffer replacements, including padding', {
+  skip: !process.env.PLAYWRIGHT_CORE || !process.env.TEST_CHROMIUM,
+  timeout: 90000
+}, async () => {
+  const { chromium } = createRequire(import.meta.url)(process.env.PLAYWRIGHT_CORE)
+  const browser = await chromium.launch({ executablePath: process.env.TEST_CHROMIUM, headless: true })
+  try {
+    const page = await browser.newPage()
+    await page.route('**/*', route => route.fulfill({ contentType: 'text/html', body: '<!doctype html>' }))
+    await page.goto('https://localhost/test')
+    await page.addScriptTag({content: 'window.nativeScreen = ' + nativeScreen.toString()})
+    const result = await page.evaluate(async () => {
+      const event = new EventTarget()
+      const frames = [[320,180], [640,360], [960,540]]
+      const buffers = frames.map(([w,h], i) => new Uint8Array(w*h*4 + i*4096).fill(60 + i))
+      const releases = [], sizes = []
+      let stops = 0, picks = 0, raw = 0, index = 0, grow = false
+      event.releaseBuffer = buffer => {
+        releases.push(buffers.findIndex(view => view.buffer === buffer))
+        structuredClone(buffer, {transfer:[buffer]})
+      }
+      const host = {
+        Event, crypto, performance, MediaStream, MediaStreamTrackGenerator, VideoFrame,
+        addEventListener: window.addEventListener.bind(window),
+        removeEventListener: window.removeEventListener.bind(window),
+        setTimeout: window.setTimeout.bind(window), clearTimeout: window.clearTimeout.bind(window),
+        chrome: { webview: event },
+        __TAURI__: {core: {async invoke(cmd, input) {
+          function post(i) {
+            event.dispatchEvent(Object.assign(new Event('sharedbufferreceived'), {
+              additionalData: {rustcordScreen:input.id, rustcordResize:i > 0},
+              getBuffer: () => buffers[i].buffer
+            }))
+          }
+          if (cmd === 'rustcord_screen_pick') {
+            picks++
+            post(0)
+            return {resolution:0, fps:30, sound:false, shared:true}
+          }
+          if (cmd === 'rustcord_screen_stop') { stops++; return }
+          if (cmd !== 'rustcord_screen_frame') throw Error('Unexpected request')
+          if (input.raw) raw++
+          await new Promise(resolve => setTimeout(resolve, 20))
+          if (grow) {
+            grow = false
+            const i = ++index
+            if (i === 1) post(i)
+            else setTimeout(() => post(i), 0)
+            return [0,0,0,buffers[i].byteLength]
+          }
+          return [...frames[index],0]
+        }}}
+      }
+      const stream = await window.nativeScreen(host)({fps:30, resolution:0, hint:'detail'})
+      const [track] = stream.getVideoTracks()
+      const reader = new MediaStreamTrackProcessor({track}).readable.getReader()
+      for (const [width] of frames) {
+        grow = sizes.length > 0
+        for (;;) {
+          const {value} = await reader.read()
+          if (!value) throw Error('Track ended during growth')
+          const size = [value.displayWidth, value.displayHeight]
+          value.close()
+          if (size[0] === width) { sizes.push(size); break }
+        }
+      }
+      track.stop()
+      await reader.cancel()
+      return {picks,raw,stops,releases,sizes}
+    })
+    assert.deepEqual(result, {picks:1, raw:0, stops:1, releases:[0,1,2], sizes:[[320,180],[640,360],[960,540]]})
+  } finally { await browser.close() }
+})
+
 test('synthetic stereo continues on still pictures and mutes without stopping video', {
   skip: !process.env.PLAYWRIGHT_CORE || !process.env.TEST_CHROMIUM,
   timeout: 90000

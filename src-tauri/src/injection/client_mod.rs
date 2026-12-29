@@ -1,10 +1,12 @@
 use include_flate::flate;
 use phf::phf_map;
+use std::time::Duration;
+use tauri::async_runtime::{self, JoinHandle};
 
 use crate::{
   config::{get_config, write_config_file},
   log,
-  util::http::blocking_client,
+  util::http::{async_client, blocking_client},
 };
 
 flate!(pub static FALLBACK: str from "./injection/shelter.js");
@@ -123,31 +125,31 @@ pub fn load_mods_js() -> String {
 }
 
 #[tauri::command]
-pub fn load_mods_css() -> String {
+pub async fn load_mods_css() -> String {
   let config = get_config();
   let enabled_mods = config.client_mods.unwrap_or_default();
-  let mut exec = String::new();
-
+  let mut client = None;
   let mut tasks = Vec::new();
 
   for mod_name in enabled_mods {
-    let styles_url = CLIENT_MODS
-      .get(mod_name.as_str())
-      .unwrap_or(
-        // Prevent panics
-        &ClientMod {
-          script: "",
-          styles: "",
-        },
-      )
-      .styles;
-
+    let Some(client_mod) = CLIENT_MODS.get(mod_name.as_str()) else {
+      continue;
+    };
+    let styles_url = client_mod.styles;
     if styles_url.is_empty() {
       continue;
     }
 
-    tasks.push(std::thread::spawn(move || {
-      let response = match blocking_client().get(styles_url).send() {
+    // Keep network waits off the UI thread. Share the connection pool and
+    // retain the previous blocking client's 30-second request timeout.
+    let client = client.get_or_insert_with(async_client).clone();
+    tasks.push(async_runtime::spawn(async move {
+      let response = match client
+        .get(styles_url)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+      {
         Ok(r) => r,
         Err(e) => {
           log!("Failed to load client mod CSS for {}: {:?}", mod_name, e);
@@ -166,20 +168,27 @@ pub fn load_mods_css() -> String {
         return String::new();
       }
 
-      response.text().expect("Failed to parse client mod CSS!")
+      response.text().await.unwrap_or_else(|e| {
+        log!("Failed to read client mod CSS for {}: {:?}", mod_name, e);
+        String::new()
+      })
     }));
   }
 
+  join_styles(tasks).await
+}
+
+// Download concurrently but keep the configured CSS cascade order.
+async fn join_styles(tasks: Vec<JoinHandle<String>>) -> String {
+  let mut exec = String::new();
   for task in tasks {
-    let result = match task.join() {
+    let result = match task.await {
       Ok(r) => r,
       Err(e) => {
-        log!("Error joining thread: {:?}", e);
+        log!("Error loading client mod CSS: {:?}", e);
         continue;
       }
     };
-
-    log!("Joining (load_mods_css)...");
 
     if result.is_empty() {
       continue;
@@ -190,4 +199,23 @@ pub fn load_mods_css() -> String {
   }
 
   exec
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn styles_preserve_cascade_order_and_ignore_missing_responses() {
+    async_runtime::block_on(async {
+      assert_eq!(join_styles(vec![]).await, "");
+      let first = async_runtime::spawn(async { ".a{color:red}".to_owned() });
+      let missing = async_runtime::spawn(async { String::new() });
+      let last = async_runtime::spawn(async { ".a{color:blue}".to_owned() });
+      assert_eq!(
+        join_styles(vec![first, missing, last]).await,
+        ";.a{color:red};.a{color:blue}"
+      );
+    });
+  }
 }

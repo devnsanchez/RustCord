@@ -1,5 +1,10 @@
 import { isJson } from './util'
 
+// Stateless expressions shared across requests. Avoid allocating match arrays
+// and scanning full message URLs to classify the Discord host.
+const discordHost = /https?:\/\/(?:[a-z]+\.)?(?:discord\.com|discordapp\.com)/
+const scienceEndpoint = /\/api\/v.*\/(science|track)/
+
 export async function proxyFetch() {
   window.nativeFetch = window.fetch
 
@@ -8,21 +13,20 @@ export async function proxyFetch() {
   console.log('[Proxy Fetch] Extension injected: ', extensionInjected)
 
   window.fetch = async (url, options) => {
-    const { http } = window.__TAURI__
-    const discordReg = /https?:\/\/(?:[a-z]+\.)?(?:discord\.com|discordapp\.com)(?:\/.*)?/g
-    const scienceReg = /\/api\/v.*\/(science|track)/g
+    const address = url.toString()
 
     // If it matches, just let it go through native OR its a relative URL
-    if (extensionInjected || url.toString().match(discordReg) || url.toString().startsWith('ipc://') || url.toString().startsWith('/')) {
+    if (extensionInjected || address.startsWith('/') || address.startsWith('ipc://') || discordHost.test(address)) {
       // Block science though!
-      if (url.toString().match(scienceReg)) {
-        console.log(`[Fetch Proxy] Blocked URL: ${url}`)
+      if (scienceEndpoint.test(address)) {
+        console.log(`[Fetch Proxy] Blocked URL: ${address}`)
         return
       }
 
       return window.nativeFetch(url, options)
     }
 
+    const { http } = window.__TAURI__
     // If there is an options.body, check if it's valid JSON. if so, set that up
     if (options && options?.body) {
       const bodyContent = isJson(String(options.body)) ? http.Body.json(options.body) : typeof options.body === 'string' ? http.Body.text(options.body) : http.Body.bytes(options.body)
@@ -58,10 +62,9 @@ export function proxyXHR() {
 
   XMLHttpRequest.prototype.open = function(...args: unknown[]) {
     const [_method, url] = args
-    const rgx = /\/api\/v.*\/(science|track)/g
-
-    if (String(url).match(rgx)) {
-      console.log(`[XHR Blocker] Blocked URL: ${url}`)
+    const address = String(url)
+    if (scienceEndpoint.test(address)) {
+      console.log(`[XHR Blocker] Blocked URL: ${address}`)
       return
     }
 

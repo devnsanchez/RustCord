@@ -314,10 +314,12 @@ impl Drop for Mapping {
   }
 }
 
-fn share_buffer(window: &Main, lease: &Lease, length: usize) -> Reply<Mapping> {
+fn share_buffer(window: &Main, lease: &Lease, length: usize, resize: bool) -> Reply<Mapping> {
   authorize(window)?;
   let (tx, rx) = mpsc::channel();
-  let data = HSTRING::from(serde_json::json!({"rustcordScreen":lease.id}).to_string());
+  let data = HSTRING::from(
+    serde_json::json!({"rustcordScreen":lease.id, "rustcordResize":resize}).to_string(),
+  );
   let key = lease.key.clone();
   window
     .with_webview(move |webview| {
@@ -465,6 +467,12 @@ fn repeat_frame(last: Option<(u32, u32)>, refresh: bool, elapsed: Duration) -> O
   last.filter(|_| refresh || elapsed >= Duration::from_secs(1))
 }
 
+// Absorb small consecutive resizes. A large jump (e.g. maximize) gets just
+// the requested size. Stay within the same pixel budget as capacity().
+fn grown_capacity(previous: usize, needed: usize) -> usize {
+  needed.max(previous + previous / 8).min(8192 * 4320 * 4)
+}
+
 fn serve(
   window: Main,
   lease: &Lease,
@@ -494,7 +502,7 @@ fn serve(
   let sound = choice.sound && audio_allowed(id);
   let extra = if sound { AUDIO_BYTES } else { 0 };
   let mut mapping = if choice.shared {
-    match share_buffer(&window, lease, video_len + extra) {
+    match share_buffer(&window, lease, video_len + extra, false) {
       Ok(m) => Some(m),
       Err("buffer") => None,
       Err(reason) => return Err(reason),
@@ -558,7 +566,7 @@ fn serve(
   let mut next = Instant::now();
   let mut last_frame = None;
   let mut sent = next;
-  let start = next;
+  let mut waiting_since = next;
   let mut live = false;
   loop {
     std::thread::sleep(next.saturating_duration_since(Instant::now()));
@@ -568,20 +576,51 @@ fn serve(
     }
     // The size of the selected item can differ
     // from the very first image (restored or maximized window, DPI change).
-    // Preserve this session and switch to sized IPC packets on growth.
+    // Keep using shared memory on growth when the consumer supports it.
     // DXGI holds on to this very image while we prepare its destination.
     // The logical monitor rectangle need not match the texture in pixels.
     let size = reader.prepare().map_err(frame_error)?;
     let needed = capacity(size.Width, size.Height)?;
     if needed > video_len {
       authorize(&window)?;
-      mapping.take();
-      choice.shared = false;
+      let remap = mapping.take().is_some() && !raw;
       last_frame = None;
+      // WGC can take another poll to deliver a complete resized image,
+      // including when the share itself has been running for hours.
+      waiting_since = Instant::now();
+      if remap {
+        let length = grown_capacity(video_len, needed) + extra;
+        match share_buffer(&window, lease, length, true) {
+          Ok(view) => {
+            // Wait for acknowledgement before touching the replacement.
+            // The event and IPC response may arrive in either order. The
+            // next request can still opt into binary IPC on a lost event.
+            mapping = Some(view);
+            video_len = length - extra;
+            replies
+              .frame
+              .take()
+              .ok_or("closed")?
+              .send(Ok(Response::new(format!("[0,0,0,{length}]"))))
+              .map_err(|_| "closed")?;
+            let request = frames.recv_timeout(IDLE).map_err(|_| "closed")?;
+            replies.frame = Some(request.reply);
+            raw = request.raw;
+            refresh = request.refresh;
+            if fps.update(request.fps) {
+              reader.set_fps(fps);
+            }
+            // No frame was read yet. DXGI still owns the pending image.
+            continue;
+          }
+          Err("buffer") => (),
+          Err(reason) => return Err(reason),
+        }
+      }
+      choice.shared = false;
       video_len = needed;
-      local.clear();
       local
-        .try_reserve_exact(video_len + extra)
+        .try_reserve_exact(video_len + extra - local.len())
         .map_err(|_| "memory")?;
       local.resize(video_len + extra, 0);
     }
@@ -596,7 +635,7 @@ fn serve(
         sent = Instant::now();
         Ok(dims)
       }
-      Ok(None) if last_frame.is_none() && start.elapsed() >= IDLE => Err("timeout"),
+      Ok(None) if last_frame.is_none() && waiting_since.elapsed() >= IDLE => Err("timeout"),
       Ok(None) => match repeat_frame(last_frame, refresh, sent.elapsed()) {
         Some(dims) => {
           sent = Instant::now();
@@ -903,6 +942,24 @@ mod tests {
     assert_eq!(session.queue(request()), Err("transport"));
     drop(frames);
     assert_eq!(session.queue(request()), Err("closed"));
+  }
+
+  #[test]
+  fn resize_is_bounded_even_for_many_small_steps() {
+    let mut bytes = capacity(1280, 720).unwrap();
+    let mut changes = 0;
+    for w in 1281..=1920 {
+      let required = capacity(w, 1080).unwrap();
+      if required > bytes {
+        bytes = grown_capacity(bytes, required);
+        changes += 1;
+      }
+      assert!(bytes >= required);
+    }
+    assert!(changes < 6);
+    let limit = capacity(8192, 4320).unwrap();
+    assert_eq!(grown_capacity(limit - 4, limit), limit);
+    assert_eq!(grown_capacity(bytes, limit), limit);
   }
 
   #[test]

@@ -115,12 +115,15 @@
     }
     // Ne jamais traduire le texte d'un message, le nom d'un contact ou le contenu saisi.
     const settingsItem = "[data-settings-sidebar-item]";
-    function navigation(item, panel) {
+    function navigation(item, panel, handled) {
         let parent = item.closest('[role="dialog"],[class*="standardSidebarView_"],[class*="settingsModal_"]') || item.closest('nav,[role=navigation]') || item.parentElement?.parentElement;
         if (panel) {
             while (parent && !parent.contains(panel)) parent = parent.parentElement;
         }
-        if (!parent || parent === document.body || !parent.querySelector(settingsItem)) return;
+        // Les entrées ont parfois chacune leur propre conteneur. C'est la
+        // zone réellement parcourue qui doit être unique dans ce lot.
+        if (!parent || parent === document.body || handled?.has(parent) || !parent.querySelector(settingsItem)) return;
+        handled?.add(parent);
         const labels = settingsItem + ',h1,h2,h3,[role=heading]' + (panel ? ',li,[role=listitem]' : '');
         for (const el of parent.querySelectorAll(labels)) {
             if (!panel?.contains(el) && Object.hasOwn(nav, el.textContent.trim())) localize(el, nav);
@@ -1119,6 +1122,7 @@ button[data-menus-fr=regler] {
 
     const ignored = '[data-menus-fr],[id^="chat-messages-"],[data-list-id="chat-messages"],[contenteditable=true]';
     const menus = '[role="menu"]';
+    const containers = [ignored, menus, nativeDialogs].join(",");
     const sections = "shltr-rroot h2,shltr-rroot h3";
     const watched = [vcScope, settingsItem, menus, sections, nativeDialogs, '[role="listbox"]'].join(",");
     function inspect(added) {
@@ -1134,13 +1138,8 @@ button[data-menus-fr=regler] {
             }
             else if (el.matches(menus)) (pendingMenus ??= new Set()).add(el);
             else if (el.matches(nativeDialogs)) (pendingDialogs ??= new Set()).add(el);
-            else if (el.matches(settingsItem)) {
-                sidebars ??= new Set();
-                if (!sidebars.has(el.parentElement)) {
-                    sidebars.add(el.parentElement);
-                    navigation(el);
-                }
-            } else if (el.matches(sections)) {
+            else if (el.matches(settingsItem)) navigation(el, null, sidebars ??= new Set());
+            else if (el.matches(sections)) {
                 if (/^(Mods du client et extensions|Client Mods & Plugins)$/.test(el.textContent.trim())) {
                     watchPanel(el.closest("shltr-rroot"), extra);
                 }
@@ -1149,13 +1148,24 @@ button[data-menus-fr=regler] {
                 watchPanel(el, vc);
             }
         }
+        // Des lignes voisines partagent les mêmes ancêtres. Le cache reste
+        // local à ce lot et suit le parent réel après les déplacements React.
+        let parent, skip, menu, dialog;
         for (const root of added) {
             if (root.matches("h1,h2,h3,[role=heading]") && !root.closest(ignored) && Object.hasOwn(nav, root.textContent.trim())
                     && root.closest('[role=dialog]')?.querySelector(settingsItem)) localize(root, nav);
-            if (coveredByParent(root, added) || root.closest(ignored)) continue;
-            const menu = root.parentElement?.closest(menus);
+            if (root.parentElement !== parent) {
+                parent = root.parentElement;
+                skip = coveredByParent(root, added);
+                const container = skip ? null : parent?.closest(containers);
+                skip ||= !!container?.closest(ignored);
+                if (!skip) {
+                    menu = container?.closest(menus);
+                    dialog = container?.closest(nativeDialogs);
+                }
+            }
+            if (skip || root.matches(ignored)) continue;
             if (menu) (pendingMenus ??= new Set()).add(menu);
-            const dialog = root.parentElement?.closest(nativeDialogs);
             if (dialog && !root.closest(pickerSelector)) (pendingDialogs ??= new Set()).add(dialog);
             if (root.matches(watched)) visit(root);
             if (root.firstElementChild) for (const el of root.querySelectorAll(watched)) visit(el);

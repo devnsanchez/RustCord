@@ -105,10 +105,10 @@ window.Dorion = {
     }],
   }
 
-  init()
+  init(platform)
 })()
 
-async function init() {
+async function init(platform: string) {
   const { event, app } = window.__TAURI__
   const { invoke } = window.__TAURI__.core
 
@@ -144,8 +144,12 @@ async function init() {
   event.listen('beforeunload', dispatchBeforeUnload)
   event.listen(event.TauriEvent.WINDOW_CLOSE_REQUESTED, dispatchBeforeUnload)
 
-  let themeJs = await handleClientModThemeInjection()
-  themeJs += await handleThemeInjection()
+  // Both functions insert their style placeholder before the first await.
+  // Read local themes while mod CSS is in flight, then apply in cascade order.
+  const [mods, themes] = await Promise.all([
+    handleClientModThemeInjection(), handleThemeInjection(platform)
+  ])
+  const themeJs = mods + themes
 
   updateOverlay({
     midtitle: 'Chargement de Discord…'
@@ -190,7 +194,7 @@ function styleString(contents: string, className: string) {
   })()`
 }
 
-async function handleThemeInjection() {
+async function handleThemeInjection(platform: string) {
   const { invoke } = window.__TAURI__.core
 
   // This needs to exist for hot-switching to work
@@ -198,14 +202,17 @@ async function handleThemeInjection() {
   ts.id = 'dorion-theme'
   document.body.appendChild(ts)
 
-  if (!window.__DORION_CONFIG__?.themes || window.__DORION_CONFIG__?.themes.length === 0) return ''
+  if (!window.__DORION_CONFIG__?.themes?.some((name: string) => name && name !== 'none')) return ''
 
   updateOverlay({
     midtitle: 'Chargement du thème…'
   })
 
-  // Get the initial theme
-  const themeContents = await invoke('get_themes').catch(e => console.error(e)) || ''
+  // Windows can reorder imports before returning the CSS. No need to send
+  // the entire stylesheet back to the client for a second pass.
+  const windows = platform === 'windows'
+  const themeContents = await invoke('get_themes', { localize: windows }).catch(e => console.error(e)) || ''
+  if (windows) return styleString(themeContents, 'dorion-theme')
 
   updateOverlay({
     midtitle: 'Préparation du thème…'
@@ -216,7 +223,7 @@ async function handleThemeInjection() {
   // Gotta adhere to filename length restrictions
   const themeName = themeNames.join('').substring(0, 254)
 
-  // Localize the imports. On windows this no longer does anything
+  // Other platforms still use the name as a cache key.
   const localized = await invoke('localize_imports', {
     css: themeContents,
     name: themeName

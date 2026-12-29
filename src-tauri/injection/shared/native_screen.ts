@@ -1,6 +1,6 @@
 type Preferences = { fps: number, resolution: number, hint: string, sound?: boolean }
 type Generator<T = VideoFrame> = MediaStreamTrack & { writable: WritableStream<T> }
-type BufferEvent = { additionalData?: { rustcordScreen?: string }, getBuffer(): ArrayBuffer }
+type BufferEvent = { additionalData?: { rustcordScreen?: string, rustcordResize?: boolean }, getBuffer(): ArrayBuffer }
 type ScreenWindow = Window & typeof globalThis & {
   MediaStreamTrackGenerator: {
     new (init: {kind: 'video'}): Generator
@@ -67,6 +67,7 @@ export function nativeScreen(browser: Window = window) {
     } catch { throw failure() }
 
     let buffer: ArrayBuffer | undefined, raw = !canMap
+    let replacement: ArrayBuffer | undefined, wakeResize: (() => void) | undefined
     let received!: () => void
     const ready = new Promise<void>(resolve => { received = resolve })
     let abort!: (error: DOMException) => void
@@ -177,17 +178,58 @@ export function nativeScreen(browser: Window = window) {
       } catch { mute() }
     }
 
+    function release(data?: ArrayBuffer) {
+      if (data) {
+        try { bridge!.releaseBuffer(data) } catch { /* WebView unloaded */ }
+      }
+    }
+
     function onBuffer(event: BufferEvent) {
       if (closed || event.additionalData?.rustcordScreen !== id) return
       try {
         const next = event.getBuffer()
+        if (event.additionalData.rustcordResize) {
+          if (!raw && buffer && !replacement && next.byteLength > buffer.byteLength) {
+            replacement = next
+            wakeResize?.()
+          } else if (next !== buffer && next !== replacement) release(next)
+          return
+        }
         if (raw || buffer) {
-          if (buffer !== next) bridge!.releaseBuffer(next)
+          if (buffer !== next) release(next)
           return
         }
         buffer = next
         received()
-      } catch { raw = true; received() }
+      } catch {
+        if (event.additionalData.rustcordResize) wakeResize?.()
+        else { raw = true; received() }
+      }
+    }
+
+    async function resize(length: number) {
+      if (!buffer || !Number.isSafeInteger(length) || length <= buffer.byteLength) throw failure()
+      // Rust has stopped writing to the previous mapping. Accept only the
+      // matching replacement, regardless of event / IPC delivery order.
+      saved = undefined
+      if (!replacement) {
+        let timeout: number | undefined
+        await new Promise<void>(resolve => {
+          wakeResize = resolve
+          timeout = host.setTimeout(resolve, 500)
+        })
+        host.clearTimeout(timeout)
+        wakeResize = undefined
+      }
+      if (closed) throw failure()
+      release(buffer)
+      buffer = replacement
+      replacement = undefined
+      if (buffer?.byteLength !== length) {
+        release(buffer)
+        buffer = undefined
+        raw = true
+      }
     }
 
     // Desktop Duplication has no Windows capture border. Keep a local stop
@@ -258,10 +300,11 @@ export function nativeScreen(browser: Window = window) {
       void writer.abort().catch(() => {})
       // The WebView owns only a read-only mapping. No frame references that
       // mapping after construction (VideoFrame copies without a transfer list).
-      if (buffer) {
-        try { bridge!.releaseBuffer(buffer) } catch { /* WebView unloaded */ }
-        buffer = undefined
-      }
+      wakeResize?.()
+      saved = undefined
+      release(replacement)
+      release(buffer)
+      replacement = buffer = undefined
       if (requested) {
         try { void core.invoke('rustcord_screen_stop', { id }).catch(() => {}) } catch { /* pagehide */ }
       }
@@ -280,6 +323,10 @@ export function nativeScreen(browser: Window = window) {
       if (closed || track.readyState === 'ended') throw failure()
       // A document replacement must not leave a desktop share running without its control.
       if (stopButton && !stopButton.isConnected) throw failure()
+      if (!raw && Array.isArray(result) && result.length === 4 && result[0] === 0 && result[1] === 0 && result[2] === 0) {
+        await resize(result[3])
+        return false
+      }
       if (!raw && (result instanceof ArrayBuffer || (Array.isArray(result) && result.length >= 12))) {
         raw = true
         saved = undefined
