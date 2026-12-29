@@ -232,7 +232,7 @@ export function nativeScreen(browser: Window = window) {
       }
     }
 
-    // Desktop Duplication has no Windows capture border. Keep a local stop
+    // Both Desktop Duplication and borderless WGC need a local stop
     // action visible in RustCord without sending source names to the page.
     function showDesktopIndicator() {
       stage = 'indicator'

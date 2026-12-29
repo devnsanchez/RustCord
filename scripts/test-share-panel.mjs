@@ -44,7 +44,24 @@ test('the native dialog matches the dark and light RustCord theme tokens', () =>
   assert.deepEqual(cssValues('outline'), ['c8e5ff', '114574'])
   assert.deepEqual(cssValues('accent'), ['92c8f6', '185a8d'])
   assert.ok(css.includes(':not([data-rustcord-custom])'))
-  for(const label of ['Écrans','Applications','Résolution','Images par seconde (IPS)','Partager le son du PC','Annuler','Partager']) {
+  for(const label of ['Écrans','Applications','Résolution','Images par seconde (IPS)','Partager le son du PC','Exclure les voix Discord','Annuler','Partager']) {
     assert.ok(panel.includes('"' + label + '"'),label)
   }
+})
+
+test('only the private picker can opt out of voice filtering, with a local stop control for borderless shares', () => {
+  const args = share.slice(share.indexOf('pub async fn rustcord_screen_pick('), share.indexOf(') -> Reply<Choice>'))
+  assert.ok(args.includes('sound: Option<bool>'))
+  assert.doesNotMatch(args, /filter_discord|borderless|process_id/)
+  assert.match(share, /filter_discord: true/)
+  const picker = share.indexOf('pick(&window, id, defaults)?')
+  const permission = share.indexOf('windows::request_borderless(')
+  const firstFrame = share.indexOf('frames.recv_timeout(IDLE)')
+  assert.ok(picker > 0 && picker < permission && permission < firstFrame)
+  assert.match(share, /choice\.desktop = borderless \|\| matches!/)
+  assert.match(share, /Reader::new\(item, fps, borderless, id\)/)
+  const wgc = read('src-tauri/src/screen/windows.rs')
+  assert.match(wgc, /RequestAccessAsync\(GraphicsCaptureAccessKind::Borderless\)/)
+  assert.match(wgc, /SetIsBorderRequired\(false\)/)
+  assert.doesNotMatch(wgc, /SetIsBorderRequired\(true\)/)
 })

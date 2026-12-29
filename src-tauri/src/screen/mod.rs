@@ -88,6 +88,8 @@ pub struct Choice {
   shared: bool,
   desktop: bool,
   #[serde(skip)]
+  filter_discord: bool,
+  #[serde(skip)]
   light: bool,
 }
 // One second of interleaved stereo PCM16 at 48 kHz. Only allocate the
@@ -377,7 +379,7 @@ impl Drop for Apartment {
 
 enum PcSound {
   Off,
-  Pending,
+  Pending { filter_discord: bool },
   Live(AudioReader),
   Ended,
 }
@@ -404,8 +406,8 @@ impl PcSound {
     if !audio_allowed(id) || output.len() != AUDIO_BYTES {
       return self.end(output);
     }
-    if matches!(self, Self::Pending) {
-      let Ok(reader) = AudioReader::new() else {
+    if let Self::Pending { filter_discord } = self {
+      let Ok(reader) = AudioReader::new(id, *filter_discord) else {
         return self.end(output);
       };
       *self = Self::Live(reader);
@@ -493,7 +495,15 @@ fn serve(
   if !active(id) {
     return Err("closed");
   }
-  choice.desktop = matches!(&item, Target::Desktop(_));
+  // Only after validating the exact source. The optional Windows prompt
+  // must finish before the WebView starts its first-frame timeout.
+  let borderless = matches!(&item, Target::Item(_)) && windows::request_borderless(&window, id);
+  if !active(id) {
+    return Err("cancelled");
+  }
+  authorize(&window)?;
+  // Show the local stop control for either borderless capture path.
+  choice.desktop = borderless || matches!(&item, Target::Desktop(_));
   let size = item.size().map_err(|e| {
     crate::log!("RustCord share size 0x{:08X}", e.code().0);
     "size"
@@ -540,7 +550,7 @@ fn serve(
     return Err("closed");
   }
   advance(id, Phase::Starting)?;
-  let mut reader = match Reader::new(item, fps) {
+  let mut reader = match Reader::new(item, fps, borderless, id) {
     Ok(reader) => reader,
     Err(e) => {
       crate::log!("RustCord share device 0x{:08X}", e.code().0);
@@ -559,7 +569,9 @@ fn serve(
   }
   crate::functionality::tray::set_screen_active(true);
   let mut pc = if sound {
-    PcSound::Pending
+    PcSound::Pending {
+      filter_discord: choice.filter_discord,
+    }
   } else {
     PcSound::Off
   };
@@ -737,6 +749,7 @@ pub async fn rustcord_screen_pick(
   let requested = sound.unwrap_or(false);
   let defaults = Choice {
     sound: requested,
+    filter_discord: true,
     fps,
     shared: shared.unwrap_or(true),
     desktop: false,
@@ -978,7 +991,9 @@ mod tests {
     let mut pcm = vec![3; AUDIO_BYTES];
     let mut off = PcSound::Off;
     assert_eq!(off.copy("test", &mut pcm, true), 0);
-    let mut pending = PcSound::Pending;
+    let mut pending = PcSound::Pending {
+      filter_discord: true,
+    };
     assert_eq!(pending.copy("test", &mut pcm, false), 0);
     // No session. Even with a picture the reader must never be opened.
     assert_eq!(pending.copy("test", &mut pcm, true), -1);

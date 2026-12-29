@@ -55,9 +55,9 @@ pub(super) enum Reader {
 }
 
 impl Reader {
-  pub(super) fn new(target: Target, fps: FrameRate) -> Result<Self> {
+  pub(super) fn new(target: Target, fps: FrameRate, borderless: bool, id: &str) -> Result<Self> {
     match target {
-      Target::Item(item) => wgc::Reader::new(item, fps).map(Self::Item),
+      Target::Item(item) => wgc::Reader::new(item, fps, borderless, id).map(Self::Item),
       Target::Desktop(source) => Desktop::new(source)
         .map(Box::new)
         .map(Self::Desktop)

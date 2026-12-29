@@ -1,5 +1,7 @@
-//! Optional PC output for the picker session. Only Windows process loopback
-//! may be activated, excluding this process and its WebView2 children.
+//! Consent is scoped to one native share. The default mix includes only
+//! approved playback applications, before a virtual mixer replays them.
+mod mix;
+mod sessions;
 
 use std::{
   mem::{ManuallyDrop, size_of},
@@ -17,7 +19,8 @@ use ::windows::{
       ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
       IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
       IAudioCaptureClient, IAudioClient, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
-      VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVE_FORMAT_PCM, WAVEFORMATEX,
+      PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+      WAVE_FORMAT_PCM, WAVEFORMATEX,
     },
     System::{
       Com::{
@@ -71,10 +74,25 @@ fn exclusion(pid: u32) -> AUDIOCLIENT_ACTIVATION_PARAMS {
   }
 }
 
-fn activate() -> Result<IAudioClient> {
-  // SAFETY: this reads the current PID only. The caller cannot supply a PID
-  // or request an unrestricted endpoint if process loopback is unavailable.
-  let params = Arc::new(exclusion(unsafe { GetCurrentProcessId() }));
+fn inclusion(pid: u32) -> AUDIOCLIENT_ACTIVATION_PARAMS {
+  AUDIOCLIENT_ACTIVATION_PARAMS {
+    ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+    Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+      ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+        TargetProcessId: pid,
+        ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+      },
+    },
+  }
+}
+
+struct Activation {
+  operation: IActivateAudioInterfaceAsyncOperation,
+  ready: mpsc::Receiver<()>,
+}
+
+fn activate(request: AUDIOCLIENT_ACTIVATION_PARAMS) -> Result<Activation> {
+  let params = Arc::new(request);
   let (done, ready) = mpsc::sync_channel(1);
   let handler: IActivateAudioInterfaceCompletionHandler = Completion {
     done,
@@ -107,29 +125,62 @@ fn activate() -> Result<IAudioClient> {
       &handler,
     )?
   };
-  ready
-    .recv_timeout(Duration::from_secs(2))
-    .map_err(|_| ERROR_TIMEOUT.to_hresult())?;
+  Ok(Activation { operation, ready })
+}
+
+fn finish(operation: IActivateAudioInterfaceAsyncOperation) -> Result<Loopback> {
   let mut status = E_UNEXPECTED;
   let mut interface = None;
   // SAFETY: completion has signalled. Check both the query and activation
   // results before touching the returned interface.
   unsafe { operation.GetActivateResult(&mut status, &mut interface)? };
   status.ok()?;
-  interface.ok_or(E_POINTER)?.cast()
+  Loopback::start(interface.ok_or(E_POINTER)?.cast()?)
 }
 
-pub(super) struct AudioReader {
+pub(super) struct AudioReader(Mode);
+
+enum Mode {
+  Filtered(mix::Filtered),
+  Standard(Loopback),
+}
+
+impl AudioReader {
+  pub(super) fn new(id: &str, filter_discord: bool) -> Result<Self> {
+    if filter_discord {
+      return mix::Filtered::new(id).map(|mix| Self(Mode::Filtered(mix)));
+    }
+    // Only the native picker can explicitly opt out. Never use this mode
+    // as a fallback for an unavailable session or a filtered mix error.
+    let activation = activate(exclusion(unsafe { GetCurrentProcessId() }))?;
+    activation
+      .ready
+      .recv_timeout(Duration::from_secs(2))
+      .map_err(|_| ERROR_TIMEOUT.to_hresult())?;
+    if !super::audio_allowed(id) {
+      return Err(E_UNEXPECTED.into());
+    }
+    finish(activation.operation).map(|reader| Self(Mode::Standard(reader)))
+  }
+
+  pub(super) fn read(&mut self, data: &mut [u8]) -> Result<usize> {
+    match &mut self.0 {
+      Mode::Filtered(reader) => reader.read(data),
+      Mode::Standard(reader) => reader.read(data),
+    }
+  }
+}
+
+struct Loopback {
   // Release the service before its client, on the same MTA worker.
   capture: IAudioCaptureClient,
   client: IAudioClient,
 }
 
-impl AudioReader {
-  pub(super) fn new() -> Result<Self> {
-    let client = activate()?;
+impl Loopback {
+  fn start(client: IAudioClient) -> Result<Self> {
     // SAFETY: WASAPI performs the conversion to interleaved signed PCM16.
-    // Polling is paced by video. Request 250 ms of headroom for slow frames.
+    // Allow 250 ms of headroom during session discovery or slow frames.
     let capture = unsafe {
       client.Initialize(
         AUDCLNT_SHAREMODE_SHARED,
@@ -148,7 +199,7 @@ impl AudioReader {
 
   /// Drain complete packets without waiting for more audio. Only the returned
   /// prefix is valid. An empty queue and an explicit packet of silence differ.
-  pub(super) fn read(&mut self, data: &mut [u8]) -> Result<usize> {
+  fn read(&mut self, data: &mut [u8]) -> Result<usize> {
     let mut written = 0;
     loop {
       // SAFETY: all packet operations run serially on this shared-mode client.
@@ -188,7 +239,7 @@ impl AudioReader {
   }
 }
 
-impl Drop for AudioReader {
+impl Drop for Loopback {
   fn drop(&mut self) {
     // SAFETY: constructed only after Start succeeds. Both COM references
     // are still owned by this worker and no packet remains outstanding.
@@ -216,6 +267,40 @@ unsafe fn copy_packet(dst: &mut [u8], src: *const u8, frames: u32, flags: u32) -
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  #[ignore = "requires Windows process loopback"]
+  fn isolated_process_loopback_starts_on_the_silent_test_process_only() {
+    use ::windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+    // SAFETY: this test is run in isolation on a new MTA thread. Discover
+    // session metadata, but never start a client for any of those PIDs.
+    unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.unwrap();
+    let _apartment = crate::screen::Apartment;
+    let me = std::process::id();
+    let owners = sessions::allowed().unwrap();
+    assert!(owners.iter().all(|owner| owner.pid() != me));
+    assert!(owners.windows(2).all(|pair| pair[0].pid() < pair[1].pid()));
+    let request = activate(inclusion(me)).unwrap();
+    request.ready.recv_timeout(Duration::from_secs(2)).unwrap();
+    // Start and release without reading samples or opening a render device.
+    drop(finish(request.operation).unwrap());
+  }
+
+  #[test]
+  fn filtered_activation_includes_only_the_selected_app_tree() {
+    let request = inclusion(1234);
+    assert_eq!(
+      request.ActivationType,
+      AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK
+    );
+    // SAFETY: inclusion initializes the ProcessLoopbackParams union member.
+    let target = unsafe { request.Anonymous.ProcessLoopbackParams };
+    assert_eq!(target.TargetProcessId, 1234);
+    assert_eq!(
+      target.ProcessLoopbackMode,
+      PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE
+    );
+  }
 
   #[test]
   fn activation_excludes_the_whole_process_tree() {

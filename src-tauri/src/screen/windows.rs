@@ -1,11 +1,12 @@
 //! CPU readback for a single Windows Graphics Capture item approved in RustCord.
 //! The caller owns the MTA and paces reads. No source is selected here.
 
-use super::FrameRate;
+use super::{FrameRate, Main, active, authorize};
 use std::{
   sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
+    mpsc,
   },
   time::{Duration, Instant},
 };
@@ -14,12 +15,13 @@ use ::windows::{
   Foundation::{TimeSpan, TypedEventHandler},
   Graphics::{
     Capture::{
-      Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem,
-      GraphicsCaptureSession,
+      Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureAccess,
+      GraphicsCaptureAccessKind, GraphicsCaptureItem, GraphicsCaptureSession,
     },
     DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
     SizeInt32,
   },
+  Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus,
   Win32::{
     Foundation::{
       E_BOUNDS, E_FAIL, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, HMODULE, RO_E_CLOSED,
@@ -52,6 +54,7 @@ const FIRST_FRAME_GRACE: Duration = Duration::from_secs(2);
 pub(super) struct Reader {
   capture: Capture,
   source: Source,
+  borderless: bool,
   // Only present while awaiting the very first image on hardware.
   warp_after: Option<Instant>,
 }
@@ -80,6 +83,71 @@ fn stage<T>(name: &'static str, result: Result<T>) -> Result<T> {
   result.inspect_err(|error| {
     crate::log!("RustCord share {name} 0x{:08X}", error.code().0 as u32);
   })
+}
+
+// Only the MTA worker waits. Leaving the document or stopping the share
+// invalidates the outstanding request, even if Windows answers late.
+fn wait_for_access<T>(
+  rx: mpsc::Receiver<T>,
+  deadline: Instant,
+  current: impl Fn() -> bool,
+) -> Option<T> {
+  while current() {
+    let remaining = deadline.checked_duration_since(Instant::now())?;
+    match rx.recv_timeout(remaining.min(Duration::from_millis(100))) {
+      Ok(value) => return (current() && Instant::now() < deadline).then_some(value),
+      Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+      Err(mpsc::RecvTimeoutError::Timeout) => (),
+    }
+  }
+  None
+}
+
+fn borderless_allowed(status: Result<AppCapabilityAccessStatus>) -> bool {
+  matches!(status, Ok(AppCapabilityAccessStatus::Allowed))
+}
+
+/// Request the optional Windows permission once, after the private chooser.
+/// This request grants no access to a source. The current document still has
+/// to ask for its first frame before the worker can create a capture session.
+pub(super) fn request_borderless(window: &Main, id: &str) -> bool {
+  // The picker can take 130 s and mapping another 5 s out of the 150 s
+  // allotted by the WebView. Keep both waits within a single deadline.
+  let deadline = Instant::now() + Duration::from_secs(12);
+  let (tx, rx) = mpsc::channel();
+  let key = id.to_owned();
+  let owner = window.clone();
+  let dispatched = window.run_on_main_thread(move || {
+    if Instant::now() >= deadline || !active(&key) || authorize(&owner).is_err() {
+      return;
+    }
+    let request = stage(
+      "wgc.border.access",
+      GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless),
+    );
+    if let Ok(request) = request
+      && let Err(late) = tx.send(request)
+    {
+      let _ = late.0.Cancel();
+    }
+  });
+  if dispatched.is_err() {
+    return false;
+  }
+  let Some(request) = wait_for_access(rx, deadline, || active(id)) else {
+    return false;
+  };
+  let (done, ready) = mpsc::channel();
+  let registered = request.when(move |status| {
+    let _ = done.send(borderless_allowed(status));
+  });
+  if registered.is_ok()
+    && let Some(allowed) = wait_for_access(ready, deadline, || active(id))
+  {
+    return allowed;
+  }
+  let _ = request.Cancel();
+  false
 }
 
 // Use an allowlist. Denial, invalid handles, a closed item and invalid input
@@ -253,14 +321,12 @@ impl Capture {
     })
   }
 
-  fn require_border(&self) -> Result<()> {
-    if !self.session.IsBorderRequired()? {
-      self.session.SetIsBorderRequired(true)?;
-      if !self.session.IsBorderRequired()? {
-        return Err(E_FAIL.into());
-      }
+  fn apply_border_preference(&self, borderless: bool) {
+    if borderless {
+      // The OS remains authoritative. Never fail a share or change the
+      // capture method just because the default indicator must stay on.
+      let _ = stage("wgc.border", self.session.SetIsBorderRequired(false));
     }
-    Ok(())
   }
 
   fn set_fps(&self, fps: FrameRate) {
@@ -271,7 +337,12 @@ impl Capture {
 }
 
 impl Reader {
-  pub(super) fn new(item: GraphicsCaptureItem, fps: FrameRate) -> Result<Self> {
+  pub(super) fn new(
+    item: GraphicsCaptureItem,
+    fps: FrameRate,
+    borderless: bool,
+    id: &str,
+  ) -> Result<Self> {
     if !stage("wgc.support", GraphicsCaptureSession::IsSupported())? {
       return Err(E_NOTIMPL.into());
     }
@@ -291,14 +362,15 @@ impl Reader {
         }
         Err(error) => return Err(error),
       };
-      // Never retry on errors checking the security indicator.
-      stage("wgc.border", capture.require_border())?;
+      capture.apply_border_preference(borderless);
       capture.set_fps(fps);
       source.ensure_open()?;
-      let started = capture
-        .graphics
-        .ensure_live()
-        .and_then(|()| stage("wgc.start", capture.session.StartCapture()));
+      let started = capture.graphics.ensure_live().and_then(|()| {
+        if !active(id) {
+          return Err(RO_E_CLOSED.into());
+        }
+        stage("wgc.start", capture.session.StartCapture())
+      });
       match started {
         Ok(()) => break capture,
         Err(error) if hardware && initialization_failure(error.code()) => {
@@ -313,6 +385,7 @@ impl Reader {
     Ok(Self {
       capture,
       source,
+      borderless,
       warp_after,
     })
   }
@@ -334,11 +407,10 @@ impl Reader {
       }
       // No frame or mapping is checked out here. Recreate replaces only the
       // D3D resources on the existing pool, preserving the original session,
-      // system border, Closed handler and exact item selected by the user.
+      // border permission, Closed handler and exact item selected by the user.
       let size = self.capture.graphics.size;
       let warp = Graphics::new(D3D_DRIVER_TYPE_WARP, size)?;
       self.source.ensure_open()?;
-      stage("wgc.border", self.capture.require_border())?;
       stage(
         "warp.recreate",
         self
@@ -347,6 +419,7 @@ impl Reader {
           .Recreate(&warp.winrt, FORMAT, BUFFERS, size),
       )?;
       self.capture.graphics = warp;
+      self.capture.apply_border_preference(self.borderless);
       self.source.ensure_open()?;
       return Ok(None);
     }
@@ -499,6 +572,58 @@ mod tests {
       DXGI_ERROR_ACCESS_DENIED, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_SESSION_DISCONNECTED,
     },
   };
+
+  #[test]
+  #[ignore = "requires Windows borderless capture API registration"]
+  fn borderless_api_is_registered_without_prompting_or_opening_a_source() {
+    use ::windows::{
+      Graphics::Capture::IGraphicsCaptureAccessStatics,
+      Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize},
+      core::factory,
+    };
+    // SAFETY: a fresh test thread, paired with RoUninitialize by Apartment.
+    unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.unwrap();
+    let _apartment = crate::screen::Apartment;
+    let _factory = factory::<GraphicsCaptureAccess, IGraphicsCaptureAccessStatics>().unwrap();
+  }
+
+  #[test]
+  fn only_explicit_windows_approval_allows_borderless_capture() {
+    use AppCapabilityAccessStatus as Access;
+    assert!(borderless_allowed(Ok(Access::Allowed)));
+    for status in [
+      Access::DeniedByUser,
+      Access::DeniedBySystem,
+      Access::NotDeclaredByApp,
+      Access::UserPromptRequired,
+      Access(99),
+    ] {
+      assert!(!borderless_allowed(Ok(status)));
+    }
+    assert!(!borderless_allowed(Err(E_ACCESSDENIED.into())));
+    assert!(!borderless_allowed(Err(E_NOTIMPL.into())));
+  }
+
+  #[test]
+  fn border_permission_cannot_outlive_a_share_or_its_deadline() {
+    let pending = || {
+      let (tx, rx) = mpsc::channel();
+      tx.send(true).unwrap();
+      rx
+    };
+    let until = Instant::now() + Duration::from_secs(1);
+    assert_eq!(wait_for_access(pending(), until, || true), Some(true));
+    assert_eq!(wait_for_access(pending(), until, || false), None);
+    let cancelled = std::cell::Cell::new(false);
+    assert_eq!(
+      wait_for_access(pending(), until, || !cancelled.replace(true)),
+      None
+    );
+    assert_eq!(wait_for_access(pending(), Instant::now(), || true), None);
+    let (tx, rx) = mpsc::channel::<bool>();
+    drop(tx);
+    assert_eq!(wait_for_access(rx, until, || true), None);
+  }
 
   #[test]
   fn startup_and_live_rate_hints_use_rounded_up_hundred_nanosecond_ticks() {

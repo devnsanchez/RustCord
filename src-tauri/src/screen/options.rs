@@ -39,6 +39,7 @@ const SCREENS: u16 = 11;
 const WINDOWS: u16 = 12;
 const LIST: u16 = 13;
 const SOUND: u16 = 14;
+const FILTER_DISCORD: u16 = 15;
 const QUALITY: u16 = 30;
 const SPEED: u16 = 40;
 const RESOLUTIONS: [(u32, &str); 6] = [
@@ -50,7 +51,8 @@ const RESOLUTIONS: [(u32, &str); 6] = [
   (0, "Source"),
 ];
 const RATES: [(u32, &str); 4] = [(15, "15"), (30, "30"), (60, "60"), (120, "120")];
-const SOUND_DETAIL: &str = "Toutes les applications sauf RustCord, même pour une seule fenêtre.";
+const SOUND_DETAIL: &str = "Le son des applications, même si tu partages une fenêtre.";
+const FILTER_DETAIL: &str = "Ignore aussi le son que RustMeeter renvoie au casque.";
 
 struct Element {
   role: Role,
@@ -109,8 +111,14 @@ fn layout(sound: bool) -> Layout {
       "Partager le son du PC",
       [12, 226, 296, 30],
     );
+    add(
+      Role::Sound,
+      FILTER_DISCORD,
+      "Exclure les voix Discord",
+      [12, 256, 296, 30],
+    );
   }
-  let y = if sound { 264 } else { 228 };
+  let y = if sound { 294 } else { 228 };
   add(Role::Cancel, CANCEL, "Annuler", [162, y, 66, 20]);
   add(Role::Share, SHARE, "Partager", [234, y, 74, 20]);
   Layout {
@@ -212,6 +220,7 @@ impl Model {
       SCREENS => !self.windows.get(),
       WINDOWS => self.windows.get(),
       SOUND => p.sound,
+      FILTER_DISCORD => p.sound && p.filter_discord,
       _ => resolution(id) == Some(p.resolution) || rate(id) == Some(p.fps),
     }
   }
@@ -223,6 +232,8 @@ impl Model {
       p.fps = fps;
     } else if id == SOUND && self.can_share_sound {
       p.sound = !p.sound;
+    } else if id == FILTER_DISCORD && self.can_share_sound && p.sound {
+      p.filter_discord = !p.filter_discord;
     }
     self.prefs.set(p);
   }
@@ -259,6 +270,8 @@ impl Dialog {
         if let Ok(child) = GetDlgItem(Some(dlg), element.id.into()) {
           if element.id == SHARE {
             let _ = EnableWindow(child, self.model.selection().is_some());
+          } else if element.id == FILTER_DISCORD {
+            let _ = EnableWindow(child, self.model.prefs.get().sound);
           }
           let _ = InvalidateRect(Some(child), None, false);
         }
@@ -332,10 +345,11 @@ impl Dialog {
           self.paint.draw(item, Role::Source, "", "", false);
         }
       } else {
-        let detail = if element.id == SOUND {
-          SOUND_DETAIL
-        } else {
-          ""
+        let detail = match element.id {
+          SOUND => SOUND_DETAIL,
+          FILTER_DISCORD if self.model.prefs.get().filter_discord => FILTER_DETAIL,
+          FILTER_DISCORD => "Les voix peuvent revenir dans le son du partage.",
+          _ => "",
         };
         self.paint.draw(
           item,
@@ -432,7 +446,9 @@ unsafe extern "system" fn dialog_proc(dlg: HWND, msg: u32, wp: WPARAM, lp: LPARA
             }
           }
           _ if notification == 0
-            && (id == SOUND || resolution(id).is_some() || rate(id).is_some()) =>
+            && (matches!(id, SOUND | FILTER_DISCORD)
+              || resolution(id).is_some()
+              || rate(id).is_some()) =>
           {
             state.model.change(id);
             state.refresh(dlg);
@@ -544,6 +560,7 @@ mod tests {
     resolution: 1080,
     fps: 60,
     sound: true,
+    filter_discord: true,
     light: false,
     desktop: false,
     shared: true,
@@ -580,10 +597,29 @@ mod tests {
   }
 
   #[test]
+  fn voice_filter_starts_enabled_and_cannot_turn_sound_on() {
+    let m = Model::new(rows(), DEFAULTS);
+    m.select(0);
+    assert!(m.chosen(FILTER_DISCORD));
+    m.change(SOUND);
+    m.change(FILTER_DISCORD);
+    assert!(!m.chosen(FILTER_DISCORD));
+    assert!(!m.selection().unwrap().1.sound);
+    m.change(SOUND);
+    assert!(m.chosen(FILTER_DISCORD));
+    m.change(FILTER_DISCORD);
+    assert!(!m.selection().unwrap().1.filter_discord);
+    assert!(m.selection().unwrap().1.sound);
+    let fresh = Model::new(rows(), DEFAULTS);
+    assert!(fresh.chosen(FILTER_DISCORD));
+  }
+
+  #[test]
   fn native_template_is_aligned_complete_and_in_bounds() {
     for sound in [true, false] {
       let l = layout(sound);
       assert_eq!(l.elements.iter().any(|e| e.id == SOUND), sound);
+      assert_eq!(l.elements.iter().any(|e| e.id == FILTER_DISCORD), sound);
       let bytes: Vec<u16> = template(&l)
         .into_iter()
         .flat_map(|w| [w as u16, (w >> 16) as u16])

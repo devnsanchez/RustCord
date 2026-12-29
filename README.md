@@ -25,6 +25,12 @@ Dans **Démarrage**, l’option **Démarrer avec Windows** est indépendante du 
 
 Avec Vencord et son extension WebScreenShare activés, choisissez une source dans le sélecteur de RustCord. Pendant le partage natif, ouvrez **Régler la vidéo** ou utilisez **Ctrl + Maj + F8** pour modifier la résolution ou la fréquence sans relancer le partage. Le son reste sur la même piste. La cible de capture peut différer de la qualité reçue, selon le débit disponible et les limites de Discord.
 
+Après la sélection de l’écran ou de la fenêtre, RustCord demande à Windows de retirer la bordure jaune. Si Windows demande une autorisation, acceptez-la pour masquer la bordure. Si Windows la refuse ou si une autre application impose la bordure sur la même source, celle-ci reste visible. Vous pouvez arrêter le partage depuis RustCord ou son icône près de l’horloge.
+
+Dans le sélecteur natif, **Partager le son du PC** inclut les applications audibles, même lorsque vous ne partagez qu’une fenêtre. **Exclure les voix Discord** est activé par défaut à chaque partage. RustCord récupère séparément le son des applications et écarte les clients Discord reconnus ainsi que le retour de RustMeeter. Vous continuez à entendre l’appel et votre micro reste inchangé.
+
+Le filtre ignore les sons système et les sources que Windows ne peut pas attribuer à une application. Il ne sépare pas les voix déjà mélangées dans un jeu ou un navigateur. Si une application reste muette, vous pouvez désactiver le filtre avant de partager. Dans ce cas, le retour d’un mixeur peut retransmettre les voix.
+
 ## Construire
 
 Installer Git, Rust stable pour Windows MSVC, les outils de compilation Visual Studio C++, Node 24, pnpm dans la version indiquée par package.json et PowerShell 7. Depuis la racine du dépôt, exécuter les commandes suivantes.

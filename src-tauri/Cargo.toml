@@ -1,7 +1,7 @@
 [package]
 name = "Dorion"
 default-run = "RustCord"
-version = "7.1.7"
+version = "7.1.8"
 description = "RustCord · Client Discord pour Windows"
 authors = ["SpikeHD"]
 license = "GPL-3.0-only"
@@ -111,10 +111,13 @@ features = [
     "Foundation",
     "Graphics_Capture",
     "Graphics_DirectX_Direct3D11",
+    "Security_Authorization_AppCapabilityAccess",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Media_Audio",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_RemoteDesktop",
     "Win32_System_Memory",
     "Win32_System_WinRT",
     "Win32_System_WinRT_Direct3D11",
