@@ -90,6 +90,8 @@ pub struct Choice {
   #[serde(skip)]
   filter_discord: bool,
   #[serde(skip)]
+  application_only: bool,
+  #[serde(skip)]
   light: bool,
 }
 // One second of interleaved stereo PCM16 at 48 kHz. Only allocate the
@@ -270,7 +272,7 @@ pub fn rustcord_screen_supported(window: Main) -> bool {
     && GraphicsCaptureSession::IsSupported().unwrap_or(false)
 }
 
-fn pick(window: &Main, id: &str, defaults: Choice) -> Reply<(Target, Choice)> {
+fn pick(window: &Main, id: &str, defaults: Choice) -> Reply<(Target, Choice, Option<(u32, u64)>)> {
   authorize(window)?;
   let sources = sources::available()?;
   if sources.is_empty() {
@@ -286,8 +288,17 @@ fn pick(window: &Main, id: &str, defaults: Choice) -> Reply<(Target, Choice)> {
   }
   // Resolve only the source approved in the private panel, on the same
   // worker apartment as the reader. No cross-apartment picker operation.
-  let item = sources.into_iter().nth(index).ok_or("selection")?.open()?;
-  Ok((item, choice))
+  let source = sources.into_iter().nth(index).ok_or("selection")?;
+  let mut choice = choice;
+  let app = if choice.application_only && choice.sound {
+    let identity = source.audio_identity();
+    // An inaccessible process cannot authorize the PC mix.
+    choice.sound = identity.is_some();
+    identity
+  } else {
+    None
+  };
+  Ok((source.open()?, choice, app))
 }
 
 // Independent writable mapping of the read-only buffer posted to WebView2.
@@ -379,7 +390,10 @@ impl Drop for Apartment {
 
 enum PcSound {
   Off,
-  Pending { filter_discord: bool },
+  Pending {
+    filter_discord: bool,
+    app: Option<(u32, u64)>,
+  },
   Live(AudioReader),
   Ended,
 }
@@ -406,8 +420,12 @@ impl PcSound {
     if !audio_allowed(id) || output.len() != AUDIO_BYTES {
       return self.end(output);
     }
-    if let Self::Pending { filter_discord } = self {
-      let Ok(reader) = AudioReader::new(id, *filter_discord) else {
+    if let Self::Pending {
+      filter_discord,
+      app,
+    } = self
+    {
+      let Ok(reader) = AudioReader::new(id, *filter_discord, *app) else {
         return self.end(output);
       };
       *self = Self::Live(reader);
@@ -490,7 +508,7 @@ fn serve(
   if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
     return Err("unsupported");
   }
-  let (item, mut choice) = pick(&window, id, defaults)?;
+  let (item, mut choice, app) = pick(&window, id, defaults)?;
   let mut fps = FrameRate::new(choice.fps)?;
   if !active(id) {
     return Err("closed");
@@ -571,6 +589,7 @@ fn serve(
   let mut pc = if sound {
     PcSound::Pending {
       filter_discord: choice.filter_discord,
+      app,
     }
   } else {
     PcSound::Off
@@ -749,6 +768,7 @@ pub async fn rustcord_screen_pick(
   let requested = sound.unwrap_or(false);
   let defaults = Choice {
     sound: requested,
+    application_only: false,
     filter_discord: true,
     fps,
     shared: shared.unwrap_or(true),
@@ -992,6 +1012,7 @@ mod tests {
     let mut off = PcSound::Off;
     assert_eq!(off.copy("test", &mut pcm, true), 0);
     let mut pending = PcSound::Pending {
+      app: Some((99, 10)),
       filter_discord: true,
     };
     assert_eq!(pending.copy("test", &mut pcm, false), 0);

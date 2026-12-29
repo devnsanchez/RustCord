@@ -40,6 +40,7 @@ const WINDOWS: u16 = 12;
 const LIST: u16 = 13;
 const SOUND: u16 = 14;
 const FILTER_DISCORD: u16 = 15;
+const APPLICATION: u16 = 16;
 const QUALITY: u16 = 30;
 const SPEED: u16 = 40;
 const RESOLUTIONS: [(u32, &str); 6] = [
@@ -105,20 +106,21 @@ fn layout(sound: bool) -> Layout {
     );
   }
   if sound {
+    add(Role::Sound, SOUND, "Partager le son", [12, 226, 296, 30]);
     add(
       Role::Sound,
-      SOUND,
-      "Partager le son du PC",
-      [12, 226, 296, 30],
+      APPLICATION,
+      "Uniquement cette application",
+      [12, 256, 296, 30],
     );
     add(
       Role::Sound,
       FILTER_DISCORD,
       "Exclure les voix Discord",
-      [12, 256, 296, 30],
+      [12, 286, 296, 30],
     );
   }
-  let y = if sound { 294 } else { 228 };
+  let y = if sound { 324 } else { 228 };
   add(Role::Cancel, CANCEL, "Annuler", [162, y, 66, 20]);
   add(Role::Share, SHARE, "Partager", [234, y, 74, 20]);
   Layout {
@@ -195,7 +197,10 @@ impl Model {
       rows,
       windows: Cell::new(windows),
       selected: Cell::new(None),
-      prefs: Cell::new(prefs),
+      prefs: Cell::new(Choice {
+        application_only: windows && prefs.sound,
+        ..prefs
+      }),
       can_share_sound: prefs.sound,
     }
   }
@@ -210,9 +215,21 @@ impl Model {
   fn tab(&self, windows: bool) {
     self.selected.set(None);
     self.windows.set(windows);
+    self.prefs.set(Choice {
+      application_only: windows && self.can_share_sound,
+      filter_discord: true,
+      ..self.prefs.get()
+    });
   }
   fn select(&self, index: usize) {
-    self.selected.set(self.visible().nth(index).map(|(i, _)| i));
+    let selected = self.visible().nth(index).map(|(i, _)| i);
+    if selected != self.selected.replace(selected) && self.windows.get() && self.can_share_sound {
+      self.prefs.set(Choice {
+        application_only: true,
+        filter_discord: true,
+        ..self.prefs.get()
+      });
+    }
   }
   fn chosen(&self, id: u16) -> bool {
     let p = self.prefs.get();
@@ -220,6 +237,7 @@ impl Model {
       SCREENS => !self.windows.get(),
       WINDOWS => self.windows.get(),
       SOUND => p.sound,
+      APPLICATION => p.sound && p.application_only,
       FILTER_DISCORD => p.sound && p.filter_discord,
       _ => resolution(id) == Some(p.resolution) || rate(id) == Some(p.fps),
     }
@@ -232,7 +250,10 @@ impl Model {
       p.fps = fps;
     } else if id == SOUND && self.can_share_sound {
       p.sound = !p.sound;
-    } else if id == FILTER_DISCORD && self.can_share_sound && p.sound {
+    } else if id == APPLICATION && self.can_share_sound && p.sound && self.windows.get() {
+      p.application_only = !p.application_only;
+      p.filter_discord = true;
+    } else if id == FILTER_DISCORD && self.can_share_sound && p.sound && !p.application_only {
       p.filter_discord = !p.filter_discord;
     }
     self.prefs.set(p);
@@ -271,7 +292,13 @@ impl Dialog {
           if element.id == SHARE {
             let _ = EnableWindow(child, self.model.selection().is_some());
           } else if element.id == FILTER_DISCORD {
-            let _ = EnableWindow(child, self.model.prefs.get().sound);
+            let p = self.model.prefs.get();
+            let _ = EnableWindow(child, p.sound && !p.application_only);
+          } else if element.id == APPLICATION {
+            let _ = EnableWindow(
+              child,
+              self.model.windows.get() && self.model.prefs.get().sound,
+            );
           }
           let _ = InvalidateRect(Some(child), None, false);
         }
@@ -346,7 +373,20 @@ impl Dialog {
         }
       } else {
         let detail = match element.id {
+          SOUND if self.model.prefs.get().application_only => {
+            "Cette application et ses sous-processus uniquement."
+          }
           SOUND => SOUND_DETAIL,
+          APPLICATION if !self.model.windows.get() => {
+            "Choisis une fenêtre dans Applications pour isoler le son."
+          }
+          APPLICATION if self.model.prefs.get().application_only => {
+            "Peut inclure ses autres onglets et fenêtres."
+          }
+          APPLICATION => "Désactivé : le son des autres applications peut être transmis.",
+          FILTER_DISCORD if self.model.prefs.get().application_only => {
+            "Les voix déjà mélangées dans l’application restent audibles."
+          }
           FILTER_DISCORD if self.model.prefs.get().filter_discord => FILTER_DETAIL,
           FILTER_DISCORD => "Les voix peuvent revenir dans le son du partage.",
           _ => "",
@@ -446,7 +486,7 @@ unsafe extern "system" fn dialog_proc(dlg: HWND, msg: u32, wp: WPARAM, lp: LPARA
             }
           }
           _ if notification == 0
-            && (matches!(id, SOUND | FILTER_DISCORD)
+            && (matches!(id, SOUND | FILTER_DISCORD | APPLICATION)
               || resolution(id).is_some()
               || rate(id).is_some()) =>
           {
@@ -561,6 +601,7 @@ mod tests {
     fps: 60,
     sound: true,
     filter_discord: true,
+    application_only: false,
     light: false,
     desktop: false,
     shared: true,
@@ -594,6 +635,31 @@ mod tests {
     );
     m.change(SOUND);
     assert!(!m.prefs.get().sound);
+  }
+
+  #[test]
+  fn application_scope_is_private_and_never_reuses_pc_consent() {
+    let model = Model::new(rows(), DEFAULTS);
+    model.change(APPLICATION);
+    assert!(!model.chosen(APPLICATION));
+    model.tab(true);
+    model.select(0);
+    assert!(model.chosen(APPLICATION));
+    model.change(FILTER_DISCORD);
+    assert!(model.chosen(FILTER_DISCORD));
+    model.change(APPLICATION);
+    assert!(!model.chosen(APPLICATION));
+    model.select(1);
+    let choice = model.selection().unwrap().1;
+    assert!(choice.application_only && choice.filter_discord);
+    assert!(
+      serde_json::to_value(choice)
+        .unwrap()
+        .get("application_only")
+        .is_none()
+    );
+    model.tab(false);
+    assert!(!model.chosen(APPLICATION));
   }
 
   #[test]

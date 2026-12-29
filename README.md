@@ -1,6 +1,8 @@
 # RustCord
 
-[Installer RustCord pour Windows x64](https://github.com/devnsanchez/RustCord/releases/latest) · [Bibliothèque RustApps](https://github.com/devnsanchez/RustApps/releases/latest)
+> Diffusion à revoir. Les [règles de Discord](https://discord.com/safety/platform-manipulation-policy-explainer) interdisent les modifications du client. La version du code peut différer des installateurs publiés. Vérifiez la signature de l’éditeur avant installation. [Sécurité](SECURITY.md) · [Données personnelles](PRIVACY.md)
+
+[Historique des versions Windows x64](https://github.com/devnsanchez/RustCord/releases/latest) · [Bibliothèque RustApps](https://github.com/devnsanchez/RustApps/releases/latest)
 
 RustCord ouvre Discord Web dans une application Windows. Les menus en français, les réglages vidéo et le sélecteur de partage sont inclus dans le client. Aucune extension française ni application de partage à installer séparément.
 
@@ -27,7 +29,9 @@ Avec Vencord et son extension WebScreenShare activés, choisissez une source dan
 
 Après la sélection de l’écran ou de la fenêtre, RustCord demande à Windows de retirer la bordure jaune. Si Windows demande une autorisation, acceptez-la pour masquer la bordure. Si Windows la refuse ou si une autre application impose la bordure sur la même source, celle-ci reste visible. Vous pouvez arrêter le partage depuis RustCord ou son icône près de l’horloge.
 
-Dans le sélecteur natif, **Partager le son du PC** inclut les applications audibles, même lorsque vous ne partagez qu’une fenêtre. **Exclure les voix Discord** est activé par défaut à chaque partage. RustCord récupère séparément le son des applications et écarte les clients Discord reconnus ainsi que le retour de RustMeeter. Vous continuez à entendre l’appel et votre micro reste inchangé.
+Pour une fenêtre, **Uniquement cette application** est actif à chaque nouvelle sélection. Seuls le processus sélectionné et ses sous-processus peuvent être audibles. Les autres fenêtres ou onglets du même processus peuvent donc être inclus. Si Windows refuse cet accès, si le processus disparaît ou si son identité change, le partage ne bascule jamais automatiquement sur le son du PC.
+
+Pour un écran ou si vous désactivez cette limite, **Partager le son** peut inclure les autres applications audibles. **Exclure les voix Discord** est activé par défaut à chaque partage. RustCord récupère séparément le son des applications et écarte les clients Discord reconnus ainsi que le retour de RustMeeter. Vous continuez à entendre l’appel et votre micro reste inchangé.
 
 Le filtre ignore les sons système et les sources que Windows ne peut pas attribuer à une application. Il ne sépare pas les voix déjà mélangées dans un jeu ou un navigateur. Si une application reste muette, vous pouvez désactiver le filtre avant de partager. Dans ce cas, le retour d’un mixeur peut retransmettre les voix.
 

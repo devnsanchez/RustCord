@@ -51,6 +51,7 @@ enum Identity {
   },
   Window {
     process: u32,
+    started: Option<u64>,
     thread: u32,
     class: String,
     caption: Vec<u16>,
@@ -81,6 +82,17 @@ impl Source {
       window: matches!(self.identity, Identity::Window { .. }),
       title: self.title.clone(),
       detail: self.detail.clone(),
+    }
+  }
+
+  pub(super) fn audio_identity(&self) -> Option<(u32, u64)> {
+    match self.identity {
+      Identity::Window {
+        process,
+        started: Some(start),
+        ..
+      } => Some((process, start)),
+      _ => None,
     }
   }
 
@@ -306,6 +318,7 @@ fn window(handle: usize) -> Option<Source> {
       handle,
       identity: Identity::Window {
         process,
+        started: super::audio::process_start(process),
         thread,
         class,
         caption,

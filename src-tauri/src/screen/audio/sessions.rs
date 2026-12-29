@@ -31,7 +31,7 @@ pub(super) struct Owner {
 }
 
 impl Owner {
-  fn open(pid: u32) -> Option<Self> {
+  pub(super) fn open(pid: u32) -> Option<Self> {
     let rights = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
     // SAFETY: OpenProcess returns a new non-inheritable handle owned here.
     let handle = unsafe { Owned::new(OpenProcess(rights, false, pid).ok()?) };
@@ -47,7 +47,7 @@ impl Owner {
     unsafe { WaitForSingleObject(*self.handle, 0) == WAIT_TIMEOUT }
   }
 
-  fn started(&self) -> Option<u64> {
+  pub(super) fn started(&self) -> Option<u64> {
     let [mut start, mut end, mut kernel, mut user] = [FILETIME::default(); 4];
     // SAFETY: the live handle permits queries, all four outputs are disjoint.
     unsafe { GetProcessTimes(*self.handle, &mut start, &mut end, &mut kernel, &mut user) }.ok()?;
@@ -225,6 +225,26 @@ fn roots(
       (!ancestors.iter().any(|id| candidates.contains_key(id))).then_some(pid)
     })
     .collect()
+}
+
+pub(super) fn selected(pid: u32, start: u64) -> Result<Owner> {
+  use ::windows::Win32::Foundation::E_ACCESSDENIED;
+  let me = std::process::id();
+  let owner = Owner::open(pid).ok_or(E_ACCESSDENIED)?;
+  let current = session_id(me)?;
+  if current == 0 || current != session_id(pid)? || owner.started() != Some(start) {
+    return Err(E_ACCESSDENIED.into());
+  }
+  let tree = processes()?;
+  if !roots(&tree, me, std::iter::once(pid), |p| {
+    Owner::open(p)?.started()
+  })
+  .contains(&pid)
+    || !owner.alive()
+  {
+    return Err(E_ACCESSDENIED.into());
+  }
+  Ok(owner)
 }
 
 pub(super) fn allowed() -> Result<Vec<Owner>> {

@@ -13,24 +13,25 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  package:
-    if: github.repository == 'devnsanchez/RustCord' && github.ref == 'refs/heads/main'
+  checks:
+    if: github.repository == 'devnsanchez/RustCord' && github.ref == 'refs/heads/main' && (github.event_name != 'workflow_dispatch' || vars.RUSTSUITE_SIGNER_SHA256 == '')
     runs-on: windows-2025
     timeout-minutes: 75
-    permissions:
-      contents: write
     defaults:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - &build_step_1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+      - &build_step_2
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
           node-version: '24'
           package-manager-cache: false
-      - name: Isoler les chemins Cargo et Tauri
+      - &build_step_3
+        name: Isoler les chemins Cargo et Tauri
         run: |
           $ErrorActionPreference = 'Stop'
           # Tauri embeds CARGO_MANIFEST_DIR verbatim. Keep it independent of the
@@ -45,7 +46,8 @@ jobs:
           [IO.Compression.ZipFile]::ExtractToDirectory($snapshot,$source)
           "RUSTCORD_BUILD=$source" >> $env:GITHUB_ENV
           "CARGO_HOME=$root\cargo" >> $env:GITHUB_ENV
-      - name: Préparer les dépendances
+      - &build_step_4
+        name: Préparer les dépendances
         run: |
           Set-Location -LiteralPath $env:RUSTCORD_BUILD
           $ErrorActionPreference = 'Stop'
@@ -59,7 +61,8 @@ jobs:
           pnpm install --frozen-lockfile
           if ($LASTEXITCODE) { throw 'Installation des dépendances impossible.' }
           ./packaging/Prepare-Shelter.ps1
-      - name: Vérifier les menus, les ressources et la migration
+      - &build_step_5
+        name: Vérifier les menus, les ressources et la migration
         run: |
           Set-Location -LiteralPath $env:RUSTCORD_BUILD
           npm run build:js
@@ -67,7 +70,8 @@ jobs:
           node --test "scripts/test-*.mjs" "src-tauri/injection/rustcord/test-*.cjs"
           if ($LASTEXITCODE) { throw 'Tests du client en échec.' }
           ./packaging/Test-Installer.ps1
-      - name: Compiler et tester le client
+      - &build_step_6
+        name: Compiler et tester le client
         env:
           GIT_HASH: ${{ github.sha }}
         run: |
@@ -94,8 +98,41 @@ jobs:
             }
           }
           "ASSET=$asset" >> $env:GITHUB_ENV
-      - name: Publier la révision validée
+
+  package:
+    if: github.repository == 'devnsanchez/RustCord' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && vars.RUSTSUITE_SIGNER_SHA256 != ''
+    environment: rustsuite-signing
+    permissions:
+      contents: write
+    runs-on: windows-2025
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - *build_step_1
+      - *build_step_2
+      - *build_step_3
+      - *build_step_4
+      - *build_step_5
+      - *build_step_6
+      - name: Signer et horodater le paquet
+        if: github.event_name == 'workflow_dispatch' && vars.RUSTSUITE_SIGNER_SHA256 != '' && env.VERSION != ''
         env:
+          RUSTSUITE_SIGNER_SHA256: ${{ vars.RUSTSUITE_SIGNER_SHA256 }}
+          RUSTSUITE_ESIGNER_ID: ${{ vars.RUSTSUITE_ESIGNER_ID }}
+          RUSTSUITE_ESIGNER_STORE: ${{ secrets.RUSTSUITE_ESIGNER_STORE }}
+          RUSTSUITE_ESIGNER_TOTP: ${{ secrets.RUSTSUITE_ESIGNER_TOTP }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Location -LiteralPath $env:RUSTCORD_BUILD
+          $digest = ./tools/Sign-Installer.ps1 -Version $env:VERSION -Path $env:ASSET
+          if ($digest -cnotmatch '^[a-f0-9]{64}$') { throw 'Signature non confirmée.' }
+          "VERIFIED_DIGEST=$digest" >> $env:GITHUB_ENV
+      - name: Préparer un brouillon privé signé
+        if: github.event_name == 'workflow_dispatch' && vars.RUSTSUITE_SIGNER_SHA256 != '' && env.VERSION != ''
+        env:
+          RUSTSUITE_SIGNER_SHA256: ${{ vars.RUSTSUITE_SIGNER_SHA256 }}
           GH_TOKEN: ${{ github.token }}
         run: |
           Set-Location -LiteralPath $env:RUSTCORD_BUILD
@@ -105,5 +142,8 @@ jobs:
           $tag = "windows-$env:GITHUB_SHA"
           $hash = (Get-FileHash $env:ASSET).Hash.ToLowerInvariant()
           $notes = "RustCord pour Windows x64, menus en français et partage vidéo intégrés. Source sous GPL-3.0 incluse dans cette publication. SHA-256 $hash"
-          gh release create $tag $env:ASSET --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --latest --title "RustCord $env:VERSION · Windows x64" --notes $notes
+          $actual = ./tools/Sign-Installer.ps1 -VerifyOnly -Version $env:VERSION -Path $env:ASSET
+          if (!$actual -or $actual -cne $env:VERIFIED_DIGEST) { throw 'Paquet signé modifié.' }
+          Write-Host "SHA-256 définitif du paquet signé · $actual"
+          gh release create $tag $env:ASSET --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --draft --title "RustCord $env:VERSION · Windows x64" --notes $notes
           if ($LASTEXITCODE) { throw 'Publication interrompue.' }

@@ -138,15 +138,34 @@ fn finish(operation: IActivateAudioInterfaceAsyncOperation) -> Result<Loopback> 
   Loopback::start(interface.ok_or(E_POINTER)?.cast()?)
 }
 
+pub(super) fn process_start(pid: u32) -> Option<u64> {
+  sessions::Owner::open(pid)?.started()
+}
+
 pub(super) struct AudioReader(Mode);
 
 enum Mode {
   Filtered(mix::Filtered),
   Standard(Loopback),
+  Application(Loopback, sessions::Owner),
 }
 
 impl AudioReader {
-  pub(super) fn new(id: &str, filter_discord: bool) -> Result<Self> {
+  pub(super) fn new(id: &str, filter_discord: bool, app: Option<(u32, u64)>) -> Result<Self> {
+    // The native chooser is the sole source of this identity. A failed
+    // process activation ends sound for this share, never widen to PC audio.
+    if let Some((pid, start)) = app {
+      let owner = sessions::selected(pid, start)?;
+      let activation = activate(inclusion(pid))?;
+      activation
+        .ready
+        .recv_timeout(Duration::from_secs(2))
+        .map_err(|_| ERROR_TIMEOUT.to_hresult())?;
+      if !super::audio_allowed(id) || !owner.alive() {
+        return Err(E_UNEXPECTED.into());
+      }
+      return finish(activation.operation).map(|stream| Self(Mode::Application(stream, owner)));
+    }
     if filter_discord {
       return mix::Filtered::new(id).map(|mix| Self(Mode::Filtered(mix)));
     }
@@ -167,6 +186,16 @@ impl AudioReader {
     match &mut self.0 {
       Mode::Filtered(reader) => reader.read(data),
       Mode::Standard(reader) => reader.read(data),
+      Mode::Application(reader, owner) => {
+        if !owner.alive() {
+          return Err(E_UNEXPECTED.into());
+        }
+        let count = reader.read(data)?;
+        if !owner.alive() {
+          return Err(E_UNEXPECTED.into());
+        }
+        Ok(count)
+      }
     }
   }
 }
