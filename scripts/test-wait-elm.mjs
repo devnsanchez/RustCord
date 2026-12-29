@@ -10,7 +10,7 @@ globalThis.MutationObserver = class {
   observe() { active.add(this) }
   disconnect() { active.delete(this) }
 }
-const root = { querySelector: () => null }
+const root = { querySelector: () => null, contains: () => true }
 const added = { nodeType: 1, matches: q => q === 'menu', ...root }
 
 test('a quiet tree releases all pending observers at the deadline', async t => {
@@ -54,12 +54,13 @@ test('a direct-child search stops reading the live collection at the first match
 })
 
 test('waiting for direct children never searches the subtrees of sibling panels', async () => {
-  const parent = { children: [] }
-  const panel = { nodeType: 1, matches: () => false, querySelector: () => assert.fail('subtree scan') }
+  const parent = { ...root, children: [] }
+  const panel = { nodeType: 1, parentNode: parent, matches: () => false, querySelector: () => assert.fail('subtree scan') }
+  const menu = { ...added, parentNode: parent }
   const result = waitForElmEx('>menu', { root: parent })
   const [observer] = active
-  observer.callback([{ target: parent, addedNodes: [...Array(1000).fill(panel), added] }])
-  assert.equal(await result, added)
+  observer.callback([{ target: parent, addedNodes: [...Array(1000).fill(panel), menu] }])
+  assert.equal(await result, menu)
   assert.equal(active.size, 0)
 })
 
@@ -72,5 +73,30 @@ test('mixed searches distinguish direct children from nested alternatives', asyn
   const item = { ...added, matches: q => q === 'item' }
   observer.callback([{ target: root, addedNodes: [item] }])
   assert.equal(await result, item)
+  assert.equal(active.size, 0)
+})
+
+test('a late nested match scopes the next lookup and leaves the original chain intact', async () => {
+  const chain = Object.freeze(['menu', 'item'])
+  const item = { ...added }
+  const menu = { ...added, querySelector: q => q === 'item' ? item : null }
+  const wrapper = { ...added, matches: () => false, querySelector: q => q === 'menu' ? menu : added }
+  const matches = []
+  const result = waitForElmEx(chain, { root, callbackFn: e => matches.push(e) })
+  const [observer] = active
+  observer.callback([{ target: root, addedNodes: [wrapper] }])
+  assert.equal(await result, item)
+  assert.deepEqual(matches, [menu, item])
+  assert.equal(await waitForElmEx(chain, { root: wrapper }), item)
+  assert.equal(active.size, 0)
+})
+
+test('transient insertions removed before the observer runs are never searched', async () => {
+  const detached = { ...added, matches: () => assert.fail('detached panel') }
+  const parent = { ...root, contains: e => e !== detached }
+  const result = waitForElmEx('menu', { root: parent })
+  const [observer] = active
+  observer.callback([{ target: parent, addedNodes: [detached, added] }])
+  assert.equal(await result, added)
   assert.equal(active.size, 0)
 })

@@ -10,7 +10,7 @@ const hooks = registerHooks({
     return next(specifier, context)
   },
 })
-const { proxyFetch, proxyXHR } = await import('../src-tauri/injection/shared/recreate.ts')
+const { proxyFetch, proxyXHR, proxyOpen, proxyAddEventListener } = await import('../src-tauri/injection/shared/recreate.ts')
 hooks.deregister()
 
 async function setup(extension) {
@@ -74,4 +74,76 @@ test('XHR preserves the receiver and arguments for non-telemetry requests', () =
     xhr.open(...args)
   }
   assert.deepEqual(xhr.calls, [args, args])
+})
+
+test('Request objects keep their native body and signal and follow the same telemetry filter', async () => {
+  const { native, bridge } = await setup(false)
+  const req = new Request('https://discord.com/api/v10/channels', { method: 'POST', body: 'test' })
+  await window.fetch(req)
+  await window.fetch(new Request('https://discord.com/api/v10/science'))
+  assert.equal(bridge.length, 0)
+  assert.equal(native.length, 1)
+  assert.equal(native[0][0], req)
+  assert.equal(req.bodyUsed, false)
+})
+
+test('reusing frozen options never replaces a caller’s body or headers', async () => {
+  const { bridge } = await setup(false)
+  const headers = new Headers({ 'Content-Type': 'text/plain' })
+  const options = Object.freeze({ method: 'POST', headers, body: 'test' })
+  window.__TAURI__.http.Body = { text: text => ({ text }) }
+  for (let i = 0; i < 2; i++) await window.fetch('https://example.invalid/', options)
+  assert.equal(options.headers, headers)
+  for (const [, init] of bridge) {
+    assert.deepEqual(init.body, { text: 'test' })
+    assert.deepEqual(init.headers, { 'content-type': 'text/plain' })
+  }
+})
+
+test('repeated listener mounting and removal leave no beforeunload callbacks', () => {
+  globalThis.window = new EventTarget()
+  proxyAddEventListener()
+  let times = 0
+  function handler() { times++; assert.equal(this, window) }
+  for (let i = 0; i < 1000; i++) {
+    window.addEventListener('beforeunload', handler)
+    window.removeEventListener('beforeunload', handler)
+  }
+  window.dispatchEvent(new Event('beforeunload'))
+  assert.equal(times, 0)
+  window.addEventListener('beforeunload', handler)
+  window.addEventListener('beforeunload', handler)
+  window.dispatchEvent(new Event('beforeunload'))
+  assert.equal(times, 1)
+})
+
+test('object handlers, signal cancellation, once and unrelated events retain native behavior', () => {
+  globalThis.window = new EventTarget()
+  proxyAddEventListener()
+  const listener = { times: 0, handleEvent() { this.times++ } }
+  const controller = new AbortController()
+  window.addEventListener('beforeunload', listener, { signal: controller.signal })
+  window.addEventListener('pagehide', listener)
+  controller.abort()
+  window.dispatchEvent(new Event('beforeunload'))
+  assert.equal(listener.times, 0)
+  window.addEventListener('beforeunload', listener, { once: true })
+  window.dispatchEvent(new Event('beforeunload'))
+  window.dispatchEvent(new Event('beforeunload'))
+  window.dispatchEvent(new Event('pagehide'))
+  assert.equal(listener.times, 2)
+})
+
+test('protocol-relative external links resolve against the document, internal links stay native', () => {
+  const external = [], local = []
+  globalThis.window = {
+    location: { href: 'https://discord.com/channels/' },
+    __TAURI__: { shell: { open: async href => external.push(href) } },
+    open: href => local.push(href)
+  }
+  proxyOpen()
+  window.open('//example.invalid/path?q=1', '_blank')
+  window.open('/channels/example')
+  assert.deepEqual(external, ['https://example.invalid/path?q=1'])
+  assert.deepEqual(local, ['/channels/example'])
 })

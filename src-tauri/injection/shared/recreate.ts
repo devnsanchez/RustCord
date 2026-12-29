@@ -13,13 +13,15 @@ export async function proxyFetch() {
   console.log('[Proxy Fetch] Extension injected: ', extensionInjected)
 
   window.fetch = async (url, options) => {
-    const address = url.toString()
+    // Request.toString() only gives "[object Request]". Keep the original
+    // stream, headers, signal and credentials in the WebView's fetch path.
+    const request = typeof Request !== 'undefined' && url instanceof Request
+    const address = request ? url.url : url.toString()
 
     // If it matches, just let it go through native OR its a relative URL
-    if (extensionInjected || address.startsWith('/') || address.startsWith('ipc://') || discordHost.test(address)) {
+    if (request || extensionInjected || address.startsWith('/') || address.startsWith('ipc://') || discordHost.test(address)) {
       // Block science though!
       if (scienceEndpoint.test(address)) {
-        console.log(`[Fetch Proxy] Blocked URL: ${address}`)
         return
       }
 
@@ -27,13 +29,14 @@ export async function proxyFetch() {
     }
 
     const { http } = window.__TAURI__
-    // If there is an options.body, check if it's valid JSON. if so, set that up
-    if (options && options?.body) {
+    // Only the bridge needs the converted values. Callers may freeze or reuse options.
+    const init = { responseType: 3, ...options }
+    if (options?.body) {
       const bodyContent = isJson(String(options.body)) ? http.Body.json(options.body) : typeof options.body === 'string' ? http.Body.text(options.body) : http.Body.bytes(options.body)
-      options.body = bodyContent
+      init.body = bodyContent
     }
 
-    if (options && options?.headers) {
+    if (options?.headers) {
       // Check if header object, if so convert back to Record<String, any>
       if (options.headers instanceof Headers) {
         const headers = {}
@@ -44,14 +47,11 @@ export async function proxyFetch() {
           headers[key] = value
         }
 
-        options.headers = headers
+        init.headers = headers
       }
     }
 
-    const response = await http.fetch(url, {
-      responseType: 3,
-      ...options
-    }).catch((e: Error) => console.error('[Proxy Fetch] Failed to fetch: ', e))
+    const response = await http.fetch(url, init).catch((e: Error) => console.error('[Proxy Fetch] Failed to fetch: ', e))
 
     return response
   }
@@ -64,7 +64,6 @@ export function proxyXHR() {
     const [_method, url] = args
     const address = String(url)
     if (scienceEndpoint.test(address)) {
-      console.log(`[XHR Blocker] Blocked URL: ${address}`)
       return
     }
 
@@ -74,30 +73,42 @@ export function proxyXHR() {
 }
 
 export function proxyAddEventListener() {
-  const original = window.addEventListener
+  const add = window.addEventListener
+  const remove = window.removeEventListener
+  // Match DOM listener identity across add/remove (including duplicate adds,
+  // capture, once and AbortSignal). Detached handlers must remain collectible.
+  const handlers = new WeakMap<EventListenerOrEventListenerObject, EventListener>()
 
-  window.addEventListener = function(...args: Parameters<typeof window.addEventListener>) {
-    const [type, listener] = args
-    if (type === 'beforeunload') {
-      args[1] = (...listenerArgs: Parameters<EventListener>) => {
-        // @ts-expect-error this is fine
-        const isTrustedOverwrite = listenerArgs[0]?.isTrustedOverwrite
+  function wrapped(listener: EventListenerOrEventListenerObject): EventListener {
+    const previous = handlers.get(listener)
+    if (previous) return previous
+    const handler: EventListener = function(this: Window, ...listenerArgs: Parameters<EventListener>) {
+      // @ts-expect-error this is fine
+      const isTrustedOverwrite = listenerArgs[0]?.isTrustedOverwrite
 
-        if (isTrustedOverwrite !== undefined) {
-          const event = listenerArgs[0]
-          listenerArgs[0] = new Proxy(event, {
-            get(target, prop, receiver) {
-              if (prop === 'isTrusted') return isTrustedOverwrite
-              return Reflect.get(target, prop, receiver)
-            }
-          })
-        }
-
-        return ('handleEvent' in listener) ? listener.handleEvent(...listenerArgs) : listener(...listenerArgs)
+      if (isTrustedOverwrite !== undefined) {
+        const event = listenerArgs[0]
+        listenerArgs[0] = new Proxy(event, {
+          get(target, prop, receiver) {
+            if (prop === 'isTrusted') return isTrustedOverwrite
+            return Reflect.get(target, prop, receiver)
+          }
+        })
       }
-    }
 
-    return original(...args)
+      return typeof listener === 'function' ? listener.apply(this, listenerArgs) : listener.handleEvent(...listenerArgs)
+    }
+    handlers.set(listener, handler)
+    return handler
+  }
+
+  window.addEventListener = function(this: Window, ...args: Parameters<typeof window.addEventListener>) {
+    if (args[0] === 'beforeunload' && args[1]) args[1] = wrapped(args[1])
+    return add.apply(this ?? window, args)
+  }
+  window.removeEventListener = function(this: Window, ...args: Parameters<typeof window.removeEventListener>) {
+    if (args[0] === 'beforeunload' && args[1]) args[1] = handlers.get(args[1]) ?? args[1]
+    return remove.apply(this ?? window, args)
   }
 }
 
@@ -109,19 +120,19 @@ const INTERNAL_DOMAINS = [
 
 const LOCAL_PROTOCOLS = ['about:', 'blob:', 'data:', 'javascript:']
 
-function isExternal(url: string) {
+function externalAddress(url: string) {
   try {
     const parsed = new URL(url, window.location.href)
 
-    if (LOCAL_PROTOCOLS.includes(parsed.protocol)) return false
+    if (LOCAL_PROTOCOLS.includes(parsed.protocol)) return
 
     if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-      return !INTERNAL_DOMAINS.some(domain => parsed.hostname === domain || parsed.hostname.endsWith(`.${domain}`))
+      if (INTERNAL_DOMAINS.some(domain => parsed.hostname === domain || parsed.hostname.endsWith(`.${domain}`))) return
     }
 
-    return true
+    return parsed.href
   } catch {
-    return false
+    return
   }
 }
 
@@ -165,15 +176,11 @@ export function proxyOpen() {
     const urlStr = url.toString()
 
     // If this needs to open externally, do so
-    if ((target === '_blank' || !target) && isExternal(urlStr)) {
-      const protocol = new URL(urlStr).protocol
-      console.log(protocol === 'http:' || protocol === 'https:' ? '[Proxy Open] External URL:' : '[Proxy Open] App scheme:', urlStr)
-
-      window.__TAURI__.shell.open(urlStr).catch((e) => console.error('[Proxy Open] Failed to open externally: ', e))
+    const external = (target === '_blank' || !target) && externalAddress(urlStr)
+    if (external) {
+      window.__TAURI__.shell.open(external).catch(() => console.error('[Proxy Open] Failed to open externally'))
       return closedPopup(urlStr)
     }
-
-    console.log('[Proxy Open] In-app URL:', urlStr)
 
     // Otherwise, use the native open
     return window.nativeOpen(urlStr, target, features)

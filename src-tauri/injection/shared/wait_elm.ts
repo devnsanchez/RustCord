@@ -1,5 +1,6 @@
-// Observes the DOM for newly added nodes and executes a callback for each.
-function observeDom(root: Element, matches: (node: Element, parent: Node) => boolean, subtree: boolean, deadline?: number): Promise<Element | null> {
+// A single insertion can contain a whole panel. Return the matching descendant,
+// just as the initial lookup does, so the next selector stays inside that panel.
+function observeDom(root: Element, find: (node: Element, parent: Node) => Element | undefined, subtree: boolean, deadline?: number): Promise<Element | null> {
   return new Promise((resolve, reject) => {
     let timer: ReturnType<typeof setTimeout> | undefined
     const cleanup = () => {
@@ -11,9 +12,11 @@ function observeDom(root: Element, matches: (node: Element, parent: Node) => boo
         for (const mutation of mutations) {
           for (let i = 0; i < mutation.addedNodes.length; i++) {
             const node = mutation.addedNodes[i]
-            if (node.nodeType === Node.ELEMENT_NODE && matches(node as Element, mutation.target)) {
+            if (node.nodeType !== Node.ELEMENT_NODE || !root.contains(node)) continue
+            const match = find(node as Element, mutation.target)
+            if (match) {
               cleanup()
-              resolve(node as Element)
+              resolve(match)
               return
             }
           }
@@ -62,10 +65,8 @@ export async function waitForElmEx(queries: Array<query> | query, cfg: Partial<w
 
   const deadline = timeout ? performance.now() + timeout : undefined
 
-  if (isString(queries)) queries = [queries]
-  loop: while (queries.length) {
-    // prepare query
-    const q = queries.shift()
+  // Plugins may reuse the same selector chain across multiple mounts.
+  for (const q of isString(queries) ? [queries] : queries) {
     if (!q) break
     const query = isString(q) ? [q] : q
     // Parse once per wait. A direct child never needs a subtree search,
@@ -75,14 +76,18 @@ export async function waitForElmEx(queries: Array<query> | query, cfg: Partial<w
       : { direct: false, selector: q })
     const directChild = selectors.every(q => q.direct)
     const elm = directChild ? findChild(root, selectors) : queryFind(root, selectors)
-    if (elm) { root = elm; if (callbackFn) callbackFn(root); continue loop }
+    if (elm) { root = elm; if (callbackFn) callbackFn(root); continue }
     const found = await observeDom(root, (e, parent) => {
       for (const { direct, selector } of selectors) {
         if (direct) {
-          if (parent === root && e.matches(selector)) return true
-        } else if (e.matches(selector) || e.querySelector(selector)) return true
+          if (parent === root && e.parentNode === root && e.matches(selector)) return e
+        } else {
+          if (e.matches(selector)) return e
+          const nested = e.querySelector(selector)
+          if (nested) return nested
+        }
       }
-      return false
+      return undefined
     }, !directChild, deadline)
     // On timeout return the last resolved parent, without a false match.
     if (!found) return root
