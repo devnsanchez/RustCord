@@ -20,6 +20,6 @@ for (const name of readdirSync(icons)) {
 // badge uses the app mark in the Windows tray.
 const unread = join(out, 'unread.svg')
 writeFileSync(unread, readFileSync(source, 'utf8').replace('</svg>',
-  '<circle cx="207" cy="207" r="44" fill="#ff485c" stroke="#262452" stroke-width="10"/></svg>'))
+  '<circle cx="51" cy="50" r="11" fill="#ff485c" stroke="#262452" stroke-width="2.5"/></svg>'))
 generate(unread, '-p', '32')
 copyFileSync(join(out, '32x32.png'), join(icons, 'tray', 'unread.png'))

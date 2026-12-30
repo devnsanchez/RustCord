@@ -1,5 +1,7 @@
 # RustCord
 
+La révision 7.1.12 est en préparation. Le sélecteur WebView respecte le refus du son enregistré. Les contrôles de diffusion et la compatibilité avec les règles du service restent en attente.
+
 > Diffusion à revoir. Les [règles de Discord](https://discord.com/safety/platform-manipulation-policy-explainer) interdisent les modifications du client. La version du code peut différer des installateurs publiés. Vérifiez la signature de l’éditeur avant installation. [Sécurité](SECURITY.md) · [Données personnelles](PRIVACY.md)
 
 [Historique des versions Windows x64](https://github.com/devnsanchez/RustCord/releases/latest) · [Bibliothèque RustApps](https://github.com/devnsanchez/RustApps/releases/latest)

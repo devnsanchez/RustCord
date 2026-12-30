@@ -269,7 +269,17 @@ dialog[data-menus-fr=qualite]::backdrop {background: #08080880}
     font-variant-numeric:tabular-nums; text-align:center; cursor:pointer;
     box-sizing:border-box; transition:background-color .12s;
 }
-[data-menus-fr=qualite] [role=group] button {padding-inline:4px; min-width:0}
+[data-menus-fr=qualite] [role=group] button {
+    position:relative; padding-inline:4px; min-width:0; min-height:40px;
+    font-variant-numeric:tabular-nums;
+}
+[data-menus-fr=qualite] [role=group] button[aria-pressed=true]::before {
+    content:""; position:absolute; inset-inline-start:5px; width:2px; height:14px;
+    border-radius:1px; background:currentColor;
+}
+[data-menus-fr=qualite] [role=group] button:disabled {opacity:.72;cursor:wait}
+[data-menus-fr=qualite] [data-apply]:disabled {cursor:wait;opacity:.72}
+[data-menus-fr=qualite] label {cursor:pointer}
 [data-menus-fr=qualite] button:hover, button[data-menus-fr]:hover, [data-menus-fr=versions] :is(button,a):hover {
     background:var(--mf-hover); transition:none;
 }
@@ -466,7 +476,10 @@ button[data-menus-fr=regler] {
     function qualityControls(dialog, sizes, rates, prefs, changed) {
         const choices = [];
         function paint() {
-            for (const [b,k,v] of choices) b.setAttribute("aria-pressed", String(prefs[k] === v));
+            for (const [b,k,v] of choices) {
+                const pressed = String(prefs[k] === v);
+                if (b.getAttribute("aria-pressed") !== pressed) b.setAttribute("aria-pressed", pressed);
+            }
         }
         function options(name, label, values, show) {
             const group = create("div");
@@ -477,6 +490,8 @@ button[data-menus-fr=regler] {
                 const b = create("button", show(n));
                 b.type = "button";
                 b.dataset[name] = n;
+                b.setAttribute("aria-label", name === "fps" ? n + " images par seconde" :
+                    n ? n + "p" : "Source, résolution d’origine");
                 b.onclick = () => { prefs[name] = n; paint(); changed(); };
                 choices.push([b, name, n]);
                 group.append(b);
@@ -699,7 +714,9 @@ button[data-menus-fr=regler] {
         // favour a legible image while the sender estimates bandwidth.
         if (direct && !prefs.hint) prefs.hint = "detail";
         prefs.pcSound = canPickPcSound(options, pick);
-        prefs.sound = !!options.audio && options.systemAudio !== "exclude";
+        // The WebView picker offers audio only if requested. Keep a saved
+        // opt-out unchecked. The native picker has its own per-share choice.
+        const offerSound = direct ? prefs.pcSound : !!options.audio && options.systemAudio !== "exclude";
         const begin = () => startCapture(nativePicker, devices, options, prefs, direct ? pick : undefined)
             .catch(error => { captureFailure(error, direct); throw error; });
         // Le panneau privé de RustCord réunit la source, la qualité et le son.
@@ -713,11 +730,11 @@ button[data-menus-fr=regler] {
             dialog.setAttribute("aria-label", "Partager ton écran");
             dialog.append(create("div", "Partager ton écran", "font-size:20px;font-weight:600;margin-bottom:16px"));
             const lock = qualityControls(dialog, resolutions, framerates, prefs, () => {});
-            if (direct ? prefs.pcSound : prefs.sound) {
+            if (offerSound) {
                 const label = create("label", "", "display:flex;align-items:center;gap:8px;margin:12px 0");
                 const sound = create("input");
                 sound.type = "checkbox";
-                sound.checked = true;
+                sound.checked = direct ? prefs.pcSound : prefs.sound;
                 sound.onchange = () => { prefs[direct ? "pcSound" : "sound"] = sound.checked; };
                 label.append(sound, "Partager le son du PC");
                 dialog.append(label);
