@@ -1,12 +1,22 @@
 # RustCord
 
-La révision 7.1.12 est en préparation. Le sélecteur WebView respecte le refus du son enregistré. Les contrôles de diffusion et la compatibilité avec les règles du service restent en attente.
+RustCord ouvre **Discord Web dans une application indépendante pour Windows**. Les menus en français et les réglages de partage sont intégrés. Vous pouvez choisir une fenêtre, régler la vidéo et limiter le son partagé à l’application sélectionnée.
+
+[Réglages du partage](#réglages-vidéo-pendant-un-partage) · [Fenêtre et démarrage](#fenêtre-et-démarrage) · [Installation](#installation-et-mise-à-jour)
+
+| Thème sombre | Thème clair |
+|:---:|:---:|
+| ![Choix de la résolution et du nombre d’images par seconde avant le partage en thème sombre](docs/apercus/partage-sombre.png) | ![Même sélecteur en thème clair avec 1080p et 60 images par seconde sélectionnés](docs/apercus/partage-clair.png) |
+
+*Sélecteur vidéo de démonstration. Le réglage choisi est **1080p à 60 images par seconde**. La qualité reçue dépend de la connexion et des limites de Discord.*
+
+Le partage natif nécessite Vencord et son extension WebScreenShare. Pendant le partage, **Ctrl + Maj + F8** permet de modifier la résolution ou la fréquence sans interrompre l’appel.
 
 > Diffusion à revoir. Les [règles de Discord](https://discord.com/safety/platform-manipulation-policy-explainer) interdisent les modifications du client. La version du code peut différer des installateurs publiés. Vérifiez la signature de l’éditeur avant installation. [Sécurité](SECURITY.md) · [Données personnelles](PRIVACY.md)
 
-[Historique des versions Windows x64](https://github.com/devnsanchez/RustCord/releases/latest) · [Bibliothèque RustApps](https://github.com/devnsanchez/RustApps/releases/latest)
+La révision 7.1.12 est en préparation. Le sélecteur WebView respecte le refus du son enregistré. Les contrôles de diffusion et la compatibilité avec les règles du service restent en attente.
 
-RustCord ouvre Discord Web dans une application Windows. Les menus en français, les réglages vidéo et le sélecteur de partage sont inclus dans le client. Aucune extension française ni application de partage à installer séparément.
+[Historique des versions Windows x64](https://github.com/devnsanchez/RustCord/releases/latest) · [Bibliothèque RustApps](https://github.com/devnsanchez/RustApps/releases/latest)
 
 ## Installation et mise à jour
 
