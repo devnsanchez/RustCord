@@ -1,4 +1,4 @@
-# RustCord
+# <img src="src-tauri/icons/128x128.png" width="40" height="40" alt="" align="absmiddle"> RustCord
 
 RustCord ouvre **Discord Web dans une application indépendante pour Windows**. Les menus en français et les réglages de partage sont intégrés. Vous pouvez choisir une fenêtre, régler la vidéo et limiter le son partagé à l’application sélectionnée.
 
@@ -14,7 +14,7 @@ Le partage natif nécessite Vencord et son extension WebScreenShare. Pendant le 
 
 > Diffusion à revoir. Les [règles de Discord](https://discord.com/safety/platform-manipulation-policy-explainer) interdisent les modifications du client. La version du code peut différer des installateurs publiés. Vérifiez la signature de l’éditeur avant installation. [Sécurité](SECURITY.md) · [Données personnelles](PRIVACY.md)
 
-La révision 7.1.12 est en préparation. Le sélecteur WebView respecte le refus du son enregistré. Les contrôles de diffusion et la compatibilité avec les règles du service restent en attente.
+La révision 7.1.13 est en préparation. Les badges d’appel et de partage conservent le logo de RustCord. Le sélecteur WebView respecte le refus du son enregistré. Les contrôles de diffusion et la compatibilité avec les règles du service restent en attente.
 
 [Historique des versions Windows x64](https://github.com/devnsanchez/RustCord/releases/latest) · [Bibliothèque RustApps](https://github.com/devnsanchez/RustApps/releases/latest)
 
@@ -35,6 +35,12 @@ Dans **Paramètres de RustCord → Fenêtre**, l’option **Fermer dans la zone 
 
 Dans **Démarrage**, l’option **Démarrer avec Windows** est indépendante du comportement de la croix. **Démarrer en mode réduit** s’applique à l’ouverture de session.
 
+Le logo violet reste visible près de l’horloge. Le badge précise l’activité en cours.
+
+| Disponible | Non lu | En appel | Micro coupé | Son coupé | Parole | Caméra | Partage |
+|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| ![RustCord](src-tauri/icons/32x32.png) | ![Message non lu](src-tauri/icons/tray/unread.png) | ![En appel](src-tauri/icons/tray/connected.png) | ![Micro coupé](src-tauri/icons/tray/muted.png) | ![Son coupé](src-tauri/icons/tray/deafened.png) | ![En train de parler](src-tauri/icons/tray/speaking.png) | ![Caméra active](src-tauri/icons/tray/video.png) | ![Partage vidéo](src-tauri/icons/tray/streaming.png) |
+
 ## Réglages vidéo pendant un partage
 
 Avec Vencord et son extension WebScreenShare activés, choisissez une source dans le sélecteur de RustCord. Pendant le partage natif, ouvrez **Régler la vidéo** ou utilisez **Ctrl + Maj + F8** pour modifier la résolution ou la fréquence sans relancer le partage. Le son reste sur la même piste. La cible de capture peut différer de la qualité reçue, selon le débit disponible et les limites de Discord.
@@ -53,6 +59,7 @@ Installer Git, Rust stable pour Windows MSVC, les outils de compilation Visual S
 
 ~~~powershell
 pnpm install --frozen-lockfile
+node scripts/rustcord-icons.mjs --check-tray
 ./packaging/Prepare-Shelter.ps1
 npm run build:js
 node --test "scripts/test-*.mjs" "src-tauri/injection/rustcord/test-*.cjs"
