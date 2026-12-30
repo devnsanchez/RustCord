@@ -75,7 +75,7 @@ pub(super) fn render(name: &str, width: i32, height: i32, draw: impl FnOnce(HDC)
     slice::from_raw_parts(bits.cast::<u8>(), bytes as usize)
   };
   assert!(
-    pixels.chunks_exact(4).any(|p| p[..3] != pixels[..3]),
+    pixels.as_chunks::<4>().0.iter().any(|p| p[..3] != pixels[..3]),
     "{name}: expected more than one RGB color"
   );
 

@@ -10,7 +10,7 @@ import { initZoomHotkeys } from './shared/zoom'
   if (window.__DORION_CONFIG__.use_native_titlebar)
     window.__TAURI__.core.invoke('set_decorations', { enable: true }).catch(_e => { }) // This is allowed to fail
 
-  initWindowsKeybinds()
+  initWindowsKeybinds(document.documentElement.getAttribute('data-dorion-platform'))
   initZoomHotkeys()
   initResizeHelpers()
   // Load up our extra css

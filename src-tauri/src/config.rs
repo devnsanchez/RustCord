@@ -106,17 +106,17 @@ impl Config {
 
   fn merge(self, other: Self) -> Self {
     Self {
-      theme: other.theme.or(self.theme.clone()),
-      themes: other.themes.or(self.themes.clone()),
-      zoom: other.zoom.or(self.zoom.clone()),
-      client_type: other.client_type.or(self.client_type.clone()),
+      theme: other.theme.or(self.theme),
+      themes: other.themes.or(self.themes),
+      zoom: other.zoom.or(self.zoom),
+      client_type: other.client_type.or(self.client_type),
       sys_tray: other.sys_tray.or(self.sys_tray),
       push_to_talk: other.push_to_talk.or(self.push_to_talk),
-      push_to_talk_keys: other.push_to_talk_keys.or(self.push_to_talk_keys.clone()),
+      push_to_talk_keys: other.push_to_talk_keys.or(self.push_to_talk_keys),
       cache_css: other.cache_css.or(self.cache_css),
       use_native_titlebar: other.use_native_titlebar.or(self.use_native_titlebar),
       start_maximized: other.start_maximized.or(self.start_maximized),
-      profile: other.profile.or(self.profile.clone()),
+      profile: other.profile.or(self.profile),
       streamer_mode_detection: other
         .streamer_mode_detection
         .or(self.streamer_mode_detection),
@@ -129,15 +129,15 @@ impl Config {
       auto_clear_cache: other.auto_clear_cache.or(self.auto_clear_cache),
       multi_instance: other.multi_instance.or(self.multi_instance),
       disable_hardware_accel: other.disable_hardware_accel.or(self.disable_hardware_accel),
-      blur: other.blur.or(self.blur.clone()),
+      blur: other.blur.or(self.blur),
       blur_css: other.blur_css.or(self.blur_css),
-      client_mods: other.client_mods.or(self.client_mods.clone()),
+      client_mods: other.client_mods.or(self.client_mods),
       unread_badge: other.unread_badge.or(self.unread_badge),
       client_plugins: other.client_plugins.or(self.client_plugins),
       tray_icon_enabled: other.tray_icon_enabled.or(self.tray_icon_enabled),
-      proxy_uri: other.proxy_uri.or(self.proxy_uri.clone()),
+      proxy_uri: other.proxy_uri.or(self.proxy_uri),
 
-      keybinds: other.keybinds.or(self.keybinds.clone()),
+      keybinds: other.keybinds.or(self.keybinds),
       keybinds_enabled: other.keybinds_enabled.or(self.keybinds_enabled),
 
       win7_style_notifications: other
@@ -213,6 +213,10 @@ pub fn read_config_file() -> String {
 #[tauri::command]
 pub fn write_config_file(contents: String) {
   let config = Config::from_str(&contents).expect("Error parsing config!");
+  store(config);
+}
+
+fn store(config: Config) {
   config
     .to_file(get_config_file())
     .expect("Error writing config!");
@@ -227,30 +231,42 @@ pub fn default_config() -> Config {
 
 #[tauri::command]
 pub fn get_config() -> Config {
+  with_config(Clone::clone)
+}
+
+// Keep short, read-only lookups under the shared lock. Never call back into
+// the config store or emit a webview event from inside the closure.
+pub(crate) fn with_config<R>(read: impl FnOnce(&Config) -> R) -> R {
   if let Ok(guard) = CONFIG_CACHE.read()
     && let Some(config) = guard.as_ref()
   {
-    return config.clone();
+    return read(config);
   }
 
   let config = Config::from_file(get_config_file()).expect("Config does not exist!");
-
-  *CONFIG_CACHE.write().unwrap() = Some(config.clone());
-
-  config
+  let mut guard = CONFIG_CACHE.write().unwrap();
+  read(guard.get_or_insert(config))
 }
 
 #[tauri::command]
 pub fn set_config(config: Config) {
-  let config_str = match serde_json::to_string(&config) {
-    Ok(config_str) => config_str,
-    Err(e) => {
-      log!("Failed to serialize config, using default config!");
-      log!("Error: {}", e);
+  store(Config::default().merge(config));
+}
 
-      return;
-    }
-  };
-
-  write_config_file(config_str);
+#[cfg(test)]
+#[test]
+fn native_merge_matches_the_previous_json_roundtrip() {
+  let mut partial = Config::default();
+  partial.rpc_server = None;
+  partial.themes = Some(vec!["étoiles.css".into()]);
+  partial.profile = Some("profil de test".into());
+  partial.client_mods = Some(vec!["Vencord".into(), "Shelter".into()]);
+  partial.push_to_talk_keys = None;
+  partial.sys_tray = Some(true);
+  let old = Config::from_str(serde_json::to_string(&partial).unwrap()).unwrap();
+  let native = Config::default().merge(partial);
+  assert_eq!(
+    serde_json::to_value(old).unwrap(),
+    serde_json::to_value(native).unwrap()
+  );
 }

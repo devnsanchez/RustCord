@@ -24,8 +24,7 @@ pub static PTT_ENABLED: AtomicBool = AtomicBool::new(false);
 
 #[tauri::command]
 pub fn get_keybinds() -> HashMap<String, Vec<KeyStruct>> {
-  let config = get_config();
-  config.keybinds.unwrap_or_default()
+  crate::config::with_config(|config| config.keybinds.clone().unwrap_or_default())
 }
 
 #[tauri::command]
@@ -50,37 +49,30 @@ pub fn set_keybind(action: String, keys: Vec<KeyStruct>) {
 #[cfg(target_os = "windows")]
 pub fn trigger_keys_pressed(
   win: tauri::WebviewWindow<crate::Runtime>,
-  keys: Vec<KeyStruct>,
+  keys: Option<Vec<KeyStruct>>,
+  codes: Option<Vec<String>>,
   pressed: bool,
 ) {
-  let keybinds = get_keybinds();
-
-  // Convert the input keys to a hotkey for comparison
-  let input_hotkey = match keystructs_to_hotkey(&keys) {
-    Some(hotkey) => hotkey,
-    None => {
-      return;
-    }
+  // Plugins may still use the original array of {code,name} objects.
+  let Some(input) = (match keys {
+    Some(keys) => keystructs_to_hotkey(&keys),
+    None => codes
+      .as_ref()
+      .and_then(|v| super::keyboard::codes_to_hotkey(v.iter().map(String::as_str))),
+  }) else {
+    return;
   };
-
-  // Find matching action(s) for these keys
-  for (action, action_keys) in &keybinds {
-    if let Some(action_hotkey) = keystructs_to_hotkey(action_keys) {
-      if hotkeys_match(&input_hotkey, &action_hotkey) {
-        log!("Key combination matched action: {}", action);
-
-        if action.starts_with("PUSH") {
-          handle_push_action(&win, action, pressed);
-        } else {
-          // For regular actions, only trigger on key press
-          if pressed {
-            handle_regular_action(&win, action);
-          }
-        }
-
-        // Only trigger the first matching action to avoid conflicts
-        return;
-      }
+  // Copy only the matching action, releasing the lock before dispatch.
+  let action = crate::config::with_config(|cfg| {
+    cfg.keybinds.as_ref()?.iter().find_map(|(name, keys)| {
+      hotkeys_match(&input, &keystructs_to_hotkey(keys)?).then(|| name.clone())
+    })
+  });
+  if let Some(action) = action {
+    if action.starts_with("PUSH") {
+      handle_push_action(&win, &action, pressed);
+    } else if pressed {
+      handle_regular_action(&win, &action);
     }
   }
 }

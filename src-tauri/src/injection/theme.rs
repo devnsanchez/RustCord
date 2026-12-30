@@ -1,14 +1,18 @@
-use std::fs;
+use std::{fs, io::Read};
 
 use crate::{
-  config::get_config,
+  config::with_config,
   util::http::blocking_client,
   util::paths::{get_theme_dir, is_plain_name},
 };
 
 #[tauri::command]
 pub fn get_themes(localize: Option<bool>) -> Result<String, String> {
-  let enabled = get_config().themes.unwrap_or_default();
+  let enabled = get_enabled_themes()?;
+  read_themes(&enabled, localize)
+}
+
+pub(super) fn read_themes(enabled: &[String], localize: Option<bool>) -> Result<String, String> {
   if !enabled.iter().any(|name| name.ends_with(".css")) {
     return Ok(String::new());
   }
@@ -24,18 +28,23 @@ pub fn get_themes(localize: Option<bool>) -> Result<String, String> {
       .filter(|name| name != "cache" && name != ".ds_store")
       .unwrap_or_default();
 
-    if file_name.ends_with(".css") && enabled.contains(&file_name) {
-      all_contents.push_str(
-        fs::read_to_string(entry.path())
-          .unwrap_or_default()
-          .as_str(),
-      );
+    if file_name.ends_with(".css")
+      && enabled.contains(&file_name)
+      && let Ok(mut file) = fs::File::open(entry.path())
+    {
+      // Append directly, keeping the previous all-or-nothing behavior per file.
+      let start = all_contents.len();
+      if file.read_to_string(&mut all_contents).is_err() {
+        all_contents.truncate(start);
+      }
     }
   }
 
   #[cfg(target_os = "windows")]
   if localize.unwrap_or(false) {
-    return Ok(crate::processors::css_preprocess::order_imports(all_contents));
+    return Ok(crate::processors::css_preprocess::order_imports(
+      all_contents,
+    ));
   }
   #[cfg(not(target_os = "windows"))]
   let _ = localize;
@@ -68,8 +77,7 @@ pub fn get_theme_names() -> Result<Vec<String>, String> {
 
 #[tauri::command]
 pub fn get_enabled_themes() -> Result<Vec<String>, String> {
-  let config = get_config();
-  Ok(config.themes.unwrap_or_default())
+  Ok(with_config(|c| c.themes.clone().unwrap_or_default()))
 }
 
 #[tauri::command]

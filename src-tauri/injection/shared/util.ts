@@ -6,12 +6,12 @@ export function cssSanitize(css: string) {
 
   document.body.appendChild(style)
 
-  if (!style.sheet) return
-
-  const result = Array.from(style.sheet.cssRules).map(rule => rule.cssText || '').join('\n')
-
-  document.body.removeChild(style)
-  return result
+  try {
+    if (!style.sheet) return
+    return Array.from(style.sheet.cssRules, rule => rule.cssText || '').join('\n')
+  } finally {
+    style.remove()
+  }
 }
 
 export async function timeout(ms: number) {
@@ -32,7 +32,7 @@ export function waitForDom() {
     if (document.body) return resolve()
     document.addEventListener('DOMContentLoaded', () => {
       resolve()
-    })
+    }, { once: true })
   })
 }
 

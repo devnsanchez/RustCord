@@ -1,20 +1,26 @@
 import { waitForDom } from './util'
 
 export function safemodeTimer(elm: HTMLDivElement) {
-  setTimeout(() => {
-    elm.classList.add('show')
+  const timer = setTimeout(() => {
+    elm?.classList.add('show')
   }, 10000)
+
+  const cleanup = () => {
+    clearTimeout(timer)
+    document.removeEventListener('keydown', tmpKeydown)
+  }
 
   const tmpKeydown = (evt: KeyboardEvent) => {
     // If loading container doesn't exist, we made it through and should stop watching key events
     if (!document.querySelector('#loadingContainer')) {
-      document.removeEventListener('keydown', tmpKeydown)
+      cleanup()
       return
     }
 
     // If spacebar, remove #loadingContainer
     if (evt.code === 'Space') {
       document.querySelector('#loadingContainer')?.remove()
+      cleanup()
     }
 
     // If F, open plugins folder
@@ -29,6 +35,7 @@ export function safemodeTimer(elm: HTMLDivElement) {
   }
 
   document.addEventListener('keydown', tmpKeydown)
+  return cleanup
 }
 
 export async function applyExtraCSS() {

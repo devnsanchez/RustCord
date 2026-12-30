@@ -1,7 +1,7 @@
 //! CPU readback for a single Windows Graphics Capture item approved in RustCord.
 //! The caller owns the MTA and paces reads. No source is selected here.
 
-use super::{FrameRate, Main, active, authorize};
+use super::{FrameRate, Main, active, authorize, readback::Readback};
 use std::{
   sync::{
     Arc,
@@ -30,9 +30,8 @@ use ::windows::{
       Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP},
       Direct3D11::{
         D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
-        D3D11_MAPPED_SUBRESOURCE, D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION, D3D11_SDK_VERSION,
-        D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device,
-        ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
+        D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+        D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
       },
       Dxgi::{
         Common::{DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
@@ -75,7 +74,7 @@ struct Graphics {
   winrt: IDirect3DDevice,
   device: ID3D11Device,
   context: ID3D11DeviceContext,
-  staging: ID3D11Texture2D,
+  staging: Readback<ID3D11Texture2D>,
   size: SizeInt32,
 }
 
@@ -180,13 +179,10 @@ fn retry_before_first_frame(
 }
 
 fn dimensions(size: SizeInt32) -> Result<(u32, u32, usize)> {
-  let (w, h) = (size.Width as u32, size.Height as u32);
-  let valid = 1..=D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
-  if !valid.contains(&w) || !valid.contains(&h) {
-    return Err(E_BOUNDS.into());
-  }
-  // Both axes are at most 16384, so even a 32-bit slice can hold w*h*4.
-  Ok((w, h, w as usize * h as usize * 4))
+  // The item can resize between the picker and Reader::new. Recheck both
+  // D3D11's per-axis limit and the transport budget before creating a pool.
+  let bytes = super::capacity(size.Width, size.Height).map_err(|_| Error::from(E_BOUNDS))?;
+  Ok((size.Width as u32, size.Height as u32, bytes))
 }
 
 fn create_device(driver: D3D_DRIVER_TYPE) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
@@ -286,7 +282,7 @@ impl Graphics {
       winrt,
       device,
       context,
-      staging,
+      staging: Readback::new(Some(staging)),
       size,
     })
   }
@@ -409,6 +405,7 @@ impl Reader {
       // D3D resources on the existing pool, preserving the original session,
       // border permission, Closed handler and exact item selected by the user.
       let size = self.capture.graphics.size;
+      self.capture.graphics.staging = Readback::new(None);
       let warp = Graphics::new(D3D_DRIVER_TYPE_WARP, size)?;
       self.source.ensure_open()?;
       stage(
@@ -423,8 +420,10 @@ impl Reader {
       self.source.ensure_open()?;
       return Ok(None);
     }
-    if matches!(frame, Ok(Some(_))) {
-      self.warp_after = None;
+    match frame {
+      Ok(Some(_)) => self.warp_after = None,
+      Ok(None) => self.capture.graphics.staging.idle(Instant::now()),
+      Err(_) => (),
     }
     frame
   }
@@ -451,7 +450,10 @@ impl Reader {
       // A resized frame can be clipped or contain undefined pixels. Return it
       // before recreating the pool, and wait for a complete frame of this size.
       drop(frame);
-      super::capacity(size.Width, size.Height).map_err(|_| Error::from(E_BOUNDS))?;
+      // The old staging texture was unmapped before this poll. Drop it
+      // before recreating the pool. Consecutive resizes need no readback
+      // texture at all until a matching, complete frame arrives.
+      graphics.staging = Readback::new(None);
       stage(
         "wgc.resize",
         self
@@ -459,7 +461,6 @@ impl Reader {
           .pool
           .Recreate(&graphics.winrt, FORMAT, BUFFERS, size),
       )?;
-      graphics.staging = stage("d3d.resize", staging_texture(&graphics.device, size))?;
       graphics.size = size;
       return Ok(None);
     }
@@ -487,27 +488,24 @@ impl Reader {
       ..Default::default()
     };
     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    graphics
+      .staging
+      .prepare(|| stage("d3d.staging", staging_texture(&graphics.device, size)))?;
+    let staging = graphics.staging.get().ok_or(E_POINTER)?;
     // SAFETY: the region fits both single-sample BGRA textures on this device.
     // Map waits for the GPU copy before we read the staging allocation.
     unsafe {
-      graphics.context.CopySubresourceRegion(
-        &graphics.staging,
-        0,
-        0,
-        0,
-        0,
-        &source,
-        0,
-        Some(&region),
-      );
+      graphics
+        .context
+        .CopySubresourceRegion(staging, 0, 0, 0, 0, &source, 0, Some(&region));
       stage(
         "d3d.map",
         graphics
           .context
-          .Map(&graphics.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)),
+          .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)),
       )?;
     }
-    let _mapping = Mapping(&graphics.context, &graphics.staging);
+    let _mapping = Mapping(&graphics.context, staging);
     let row = width as usize * 4;
     let stride = mapped.RowPitch as usize;
     if mapped.pData.is_null() || stride < row || stride > isize::MAX as usize / height as usize {
@@ -585,6 +583,21 @@ mod tests {
     unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.unwrap();
     let _apartment = crate::screen::Apartment;
     let _factory = factory::<GraphicsCaptureAccess, IGraphicsCaptureAccessStatics>().unwrap();
+  }
+
+  #[test]
+  fn source_dimensions_enforce_the_transport_limit_before_pool_creation() {
+    let size = |width, height| {
+      dimensions(SizeInt32 {
+        Width: width,
+        Height: height,
+      })
+    };
+    assert_eq!(size(8192, 4320).unwrap().2, 141_557_760);
+    assert_eq!(size(4320, 8192).unwrap().2, 141_557_760);
+    for (width, height) in [(0, 1), (-1, 1), (16385, 1), (8192, 4321), (16384, 16384)] {
+      assert_eq!(size(width, height).unwrap_err().code(), E_BOUNDS);
+    }
   }
 
   #[test]

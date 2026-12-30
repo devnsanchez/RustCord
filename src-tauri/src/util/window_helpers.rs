@@ -77,16 +77,20 @@ fn persist_zoom(zoom: f64) {
   set_config(config);
 }
 
+fn saved_zoom() -> f64 {
+  crate::config::with_config(|config| {
+    config
+      .zoom
+      .as_deref()
+      .and_then(|v| v.parse().ok())
+      .unwrap_or(1.0)
+  })
+}
+
 #[cfg(target_os = "windows")]
 #[tauri::command]
 pub fn window_zoom_level(win: tauri::WebviewWindow<crate::Runtime>, value: Option<f64>) {
-  let zoom = value.unwrap_or(
-    get_config()
-      .zoom
-      .unwrap_or("1.0".to_string())
-      .parse::<f64>()
-      .unwrap_or(1.0),
-  );
+  let zoom = value.unwrap_or_else(saved_zoom);
 
   if value.is_some() {
     persist_zoom(zoom);
@@ -101,13 +105,7 @@ pub fn window_zoom_level(win: tauri::WebviewWindow<crate::Runtime>, value: Optio
 #[cfg(not(target_os = "windows"))]
 #[tauri::command]
 pub fn window_zoom_level(win: tauri::WebviewWindow<crate::Runtime>, value: Option<f64>) {
-  let zoom = value.unwrap_or(
-    get_config()
-      .zoom
-      .unwrap_or("1.0".to_string())
-      .parse::<f64>()
-      .unwrap_or(1.0),
-  );
+  let zoom = value.unwrap_or_else(saved_zoom);
 
   if value.is_some() {
     persist_zoom(zoom);
@@ -149,10 +147,8 @@ pub fn set_user_agent(win: &tauri::WebviewWindow<crate::Runtime>) {
 
         unsafe { env.BrowserVersionString(&mut browser_version)? };
 
-        let browser_version = unsafe { browser_version.to_string()? }
-          .chars()
-          .take_while(|&c| c != '.')
-          .collect::<String>();
+        let version = webview2_com::take_pwstr(browser_version);
+        let browser_version = version.split('.').next().unwrap_or_default();
 
         log!("Webview2 Chromium version: {browser_version}.0.0.0");
 

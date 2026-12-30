@@ -257,6 +257,40 @@ test('an accepted picker awaiting its first frame cannot be superseded, frame bu
   f.verify()
 })
 
+test('only private packets after priming transfer ownership, with a fallback for older hosts', async () => {
+  for (const supported of [false, true]) {
+    const f = fixture({autoBuffer:false, choice:{sound:false, shared:false, resolution:0, fps:30}})
+    let attempts = 0
+    f.browser.VideoFrame = class {
+      constructor(bytes, init) {
+        assert.equal(bytes.byteOffset, 12)
+        assert.equal(bytes.byteLength, 128)
+        if (init.transfer) {
+          attempts++
+          if (!supported) throw new TypeError('no transfer')
+          bytes = structuredClone(bytes, {transfer:init.transfer})
+        }
+        assert.ok(bytes.every(x => x === 91))
+      }
+      close() { this.closed = true }
+    }
+    const opening = nativeScreen(f.browser, true)(prefs)
+    await flush()
+    for (let i = 0; i < 3; i++) {
+      const packet = new Uint8Array(12 + 128).fill(91)
+      new Uint32Array(packet.buffer,0,3).set([8,4,0])
+      f.frame(packet.buffer)
+      if (!i) await opening
+      await flush()
+      assert.equal(packet.byteLength, supported && i ? 0 : 140)
+      f.advance(1600)
+    }
+    assert.equal(attempts, supported ? 2 : 1)
+    f.track.stop()
+    f.verify(false)
+  }
+})
+
 test('unsupported hosts never open a native picker and a missing bridge allows IPC', () => {
   assert.equal(nativeScreen({}), undefined)
   const f = fixture()
@@ -342,6 +376,7 @@ test('a window can outgrow the first buffer between selection and the first fram
   assert.equal(f.writes[0].init.displayWidth,16)
   assert.equal(f.writes[0].init.displayHeight,8)
   assert.equal(f.calls.at(-1)[1].raw,true)
+  assert.equal(f.released.length, 1)
   stream.getVideoTracks()[0].stop()
   f.verify()
 })
@@ -380,6 +415,38 @@ test('growth keeps the shared path, PCM and quality change for either IPC delive
     assert.equal(f.calls.filter(([cmd]) => cmd === 'rustcord_screen_pick').length, 1)
     f.track.stop()
     f.verify(true, [bytes.buffer])
+  }
+})
+
+test('a stable smaller source releases the big mapping, preserving PCM and a static frame', async () => {
+  for (const eventFirst of [true, false]) {
+    const f = fixture({audio:true, choice:{resolution:0,fps:30,sound:true,shared:true}})
+    const opening = f.launch({sound:true})
+    await flush()
+    f.frame([8,4,0])
+    const stream = await opening
+    const small = new Uint8Array(4*2*4 + 192000)
+    small.fill(91, 0, 4*2*4)
+    small.fill(13, 4*2*4)
+    if (eventFirst) f.remap(small.buffer)
+    f.frame([0,0,0,small.length])
+    await flush()
+    if (!eventFirst) {
+      assert.equal(f.released.length, 0)
+      f.remap(small.buffer)
+      await flush()
+    }
+    assert.equal(f.released.length, 1)
+    assert.equal(f.calls.at(-1)[1].raw, false)
+    f.frame([4,2,1920])
+    await flush()
+    assert.equal(f.audioWrites.length, 1)
+    assert.ok(f.audioWrites[0].init.data.every(v => v === 13))
+    assert.equal(f.writes[1].init.codedWidth, 4)
+    assert.equal(stream.rustcordVideo.get().width, 4)
+    assert.equal(f.calls.filter(([cmd]) => cmd === 'rustcord_screen_pick').length, 1)
+    f.track.stop()
+    f.verify(true, [small.buffer])
   }
 })
 
@@ -440,6 +507,13 @@ test('refused WebView memory uses private pixels without another picker', async 
   await opening
   assert.equal(copies,1)
   assert.equal(f.calls.at(-1)[1].raw,true)
+  const packet = new Uint8Array(12 + 8*4*4)
+  new Int32Array(packet.buffer,0,3).set([8,4,0])
+  packet.fill(27,12)
+  f.frame(packet.buffer)
+  await flush()
+  assert.equal(copies,2)
+  assert.equal(f.released.length,1)
   assert.equal(f.calls.filter(([cmd]) => cmd === 'rustcord_screen_pick').length,1)
   f.track.stop()
   f.verify()

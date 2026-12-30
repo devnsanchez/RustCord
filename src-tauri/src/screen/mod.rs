@@ -7,6 +7,7 @@ mod paint;
 mod pixels;
 #[cfg(test)]
 mod preview;
+mod readback;
 mod sources;
 mod windows;
 use self::audio::AudioReader;
@@ -31,7 +32,7 @@ use std::{
   },
   time::{Duration, Instant},
 };
-use tauri::WebviewWindow;
+use tauri::{Manager, WebviewWindow};
 use tokio::sync::oneshot;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
   COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_ONLY, ICoreWebView2_17, ICoreWebView2Environment12,
@@ -272,7 +273,9 @@ pub fn rustcord_screen_supported(window: Main) -> bool {
     && GraphicsCaptureSession::IsSupported().unwrap_or(false)
 }
 
-fn pick(window: &Main, id: &str, defaults: Choice) -> Reply<(Target, Choice, Option<(u32, u64)>)> {
+type Selection = (Target, Choice, Option<(u32, u64)>);
+
+fn pick(window: &Main, id: &str, defaults: Choice) -> Reply<Selection> {
   authorize(window)?;
   let sources = sources::available()?;
   if sources.is_empty() {
@@ -493,6 +496,49 @@ fn grown_capacity(previous: usize, needed: usize) -> usize {
   needed.max(previous + previous / 8).min(8192 * 4320 * 4)
 }
 
+// Wait for a complete image at the smaller size and for resizing to stop.
+// Avoid remapping for minor changes, or retrying failed allocations every poll.
+#[derive(Default)]
+struct Reclaim(Option<((u32, u32), Instant)>);
+
+impl Reclaim {
+  fn due(
+    &mut self,
+    now: Instant,
+    allocated: usize,
+    size: (u32, u32),
+    last: Option<(u32, u32)>,
+  ) -> bool {
+    let needed = size.0 as usize * size.1 as usize * 4;
+    let unused = allocated.saturating_sub(needed);
+    if last != Some(size) || unused < 4 * 1024 * 1024 || unused < allocated.div_ceil(4) {
+      self.0 = None;
+      return false;
+    }
+    // Keep the existing fast path for large reductions. Wait longer for
+    // intermediate sizes so the 12.5% growth allowance still absorbs drags.
+    let delay = if needed <= allocated / 2 { 3 } else { 10 };
+    if let Some((candidate, since)) = self.0
+      && candidate == size
+    {
+      if now.saturating_duration_since(since) < Duration::from_secs(delay) {
+        return false;
+      }
+      self.0 = None;
+      return true;
+    }
+    self.0 = Some((size, now));
+    false
+  }
+}
+
+// A static source may never send another frame. Preserve just its current
+// pixels, never the unused tail of the old buffer or any previous sound.
+fn compact_frame(old: &[u8], new: &mut [u8], needed: usize) {
+  new[..needed].copy_from_slice(&old[..needed]);
+  new[needed..].fill(0);
+}
+
 fn serve(
   window: Main,
   lease: &Lease,
@@ -586,6 +632,7 @@ fn serve(
     return Err("closed");
   }
   crate::functionality::tray::set_screen_active(true);
+  crate::window::background::communication_changed(window.app_handle(), true);
   let mut pc = if sound {
     PcSound::Pending {
       filter_discord: choice.filter_discord,
@@ -599,6 +646,7 @@ fn serve(
   let mut sent = next;
   let mut waiting_since = next;
   let mut live = false;
+  let mut reclaim = Reclaim::default();
   loop {
     std::thread::sleep(next.saturating_duration_since(Instant::now()));
     let polled_at = Instant::now();
@@ -612,18 +660,34 @@ fn serve(
     // The logical monitor rectangle need not match the texture in pixels.
     let size = reader.prepare().map_err(frame_error)?;
     let needed = capacity(size.Width, size.Height)?;
-    if needed > video_len {
+    let shrink = reclaim.due(
+      polled_at,
+      video_len,
+      (size.Width as u32, size.Height as u32),
+      last_frame,
+    );
+    if needed > video_len || shrink {
       authorize(&window)?;
-      let remap = mapping.take().is_some() && !raw;
-      last_frame = None;
-      // WGC can take another poll to deliver a complete resized image,
-      // including when the share itself has been running for hours.
-      waiting_since = Instant::now();
+      let remap = mapping.is_some() && !raw;
+      if !shrink {
+        mapping = None;
+        last_frame = None;
+        // WGC can take another poll to deliver a complete resized image.
+        waiting_since = Instant::now();
+      }
       if remap {
-        let length = grown_capacity(video_len, needed) + extra;
+        let length = if shrink {
+          needed
+        } else {
+          grown_capacity(video_len, needed)
+        } + extra;
         match share_buffer(&window, lease, length, true) {
-          Ok(view) => {
-            // Wait for acknowledgement before touching the replacement.
+          Ok(mut view) => {
+            // The previous request handed its frame to the writer. JS will
+            // not consume pixels from this mapping until the next reply.
+            if let Some(old) = &mut mapping {
+              compact_frame(old.bytes(), view.bytes(), needed);
+            }
             // The event and IPC response may arrive in either order. The
             // next request can still opt into binary IPC on a lost event.
             mapping = Some(view);
@@ -637,7 +701,7 @@ fn serve(
             let request = frames.recv_timeout(IDLE).map_err(|_| "closed")?;
             replies.frame = Some(request.reply);
             raw = request.raw;
-            refresh = request.refresh;
+            refresh = shrink || request.refresh;
             if fps.update(request.fps) {
               reader.set_fps(fps);
             }
@@ -648,12 +712,27 @@ fn serve(
           Err(reason) => return Err(reason),
         }
       }
-      choice.shared = false;
-      video_len = needed;
-      local
-        .try_reserve_exact(video_len + extra - local.len())
-        .map_err(|_| "memory")?;
-      local.resize(video_len + extra, 0);
+      if !shrink {
+        choice.shared = false;
+        video_len = needed;
+        local
+          .try_reserve_exact(video_len + extra - local.len())
+          .map_err(|_| "memory")?;
+        local.resize(video_len + extra, 0);
+      } else if !remap {
+        // If a smaller shared allocation failed, leave the original intact.
+        // Binary replies can instead move to a smaller local backing store.
+        let mut smaller = Vec::new();
+        if smaller.try_reserve_exact(needed + extra).is_ok() {
+          let old = mapping.as_mut().map_or(local.as_mut_slice(), Mapping::bytes);
+          smaller.extend_from_slice(&old[..needed]);
+          smaller.resize(needed + extra, 0);
+          mapping = None;
+          local = smaller;
+          video_len = needed;
+          choice.shared = false;
+        }
+      }
     }
     let bytes = match &mut mapping {
       Some(view) => view.bytes(),
@@ -803,8 +882,10 @@ pub async fn rustcord_screen_pick(
         choice: Some(tx),
         frame: None,
       };
+      let app = window.app_handle().clone();
       let result = serve(window, &lease, defaults, frames, &mut replies);
       drop(lease);
+      crate::window::background::communication_changed(&app, false);
       let reason = result.err().unwrap_or("closed");
       if let Some(tx) = replies.choice {
         let _ = tx.send(Err(reason));
@@ -1038,6 +1119,71 @@ mod tests {
       assert!(!trusted("main", &tauri::Url::parse(raw).unwrap()));
     }
   }
+  #[test]
+  fn intermediate_video_shrink_waits_for_stable_dimensions() {
+    let initial = capacity(3840, 2160).unwrap();
+    let size = (3200, 1800);
+    let reduced = capacity(3200, 1800).unwrap();
+    assert!(reduced > initial / 2);
+    let start = Instant::now();
+    let mut reclaim = Reclaim::default();
+    let mut due = |second: u64, dims| {
+      reclaim.due(
+        start + Duration::from_secs(second),
+        initial,
+        dims,
+        Some(dims),
+      )
+    };
+    assert!(!due(0, size));
+    assert!(!due(3, size));
+    assert!(!due(9, (3199, 1800)));
+    assert!(!due(10, size));
+    assert!(!due(19, size));
+    assert!(due(20, size));
+    assert!(!due(21, (3600, 2000)));
+    assert!(!due(60, (3600, 2000)));
+    assert!(!due(61, (4096, 2160)));
+    assert_eq!(initial - reduced, 10_137_600);
+    println!("video buffer bytes after stable resize: {initial} -> {reduced}");
+  }
+
+  #[test]
+  fn smaller_buffers_wait_for_stable_video_and_do_not_replay_audio() {
+    let large = capacity(3840, 2160).unwrap();
+    let small = capacity(1280, 720).unwrap();
+    let size = (1280, 720);
+    let now = Instant::now();
+    let later = now + Duration::from_secs(3);
+    let mut reclaim = Reclaim::default();
+    assert!(!reclaim.due(now, large, size, None));
+    assert!(!reclaim.due(later, large, size, Some((3840, 2160))));
+    assert!(!reclaim.due(later, large, size, Some(size)));
+    assert!(!reclaim.due(later + Duration::from_millis(2999), large, size, Some(size)));
+    let changed = (1920, 1080);
+    assert!(!reclaim.due(
+      later + Duration::from_secs(3),
+      large,
+      changed,
+      Some(changed)
+    ));
+    assert!(!reclaim.due(later + Duration::from_secs(4), large, size, Some(size)));
+    assert!(reclaim.due(later + Duration::from_secs(7), large, size, Some(size)));
+    assert!(!reclaim.due(later + Duration::from_secs(8), small, size, Some(size)));
+    for allocated in [small + 1024, small * 2] {
+      assert!(!reclaim.due(now, allocated, size, Some(size)));
+      assert!(!reclaim.due(later, allocated, size, Some(size)));
+    }
+
+    let before = vec![37; large + AUDIO_BYTES];
+    let mut after = vec![42; small + AUDIO_BYTES];
+    compact_frame(&before, &mut after, small);
+    assert_eq!(before.len() - after.len(), 29_491_200);
+    assert_eq!(&after[..small], &before[..small]);
+    assert!(after[small..].iter().all(|b| *b == 0));
+    println!("video+audio bytes: {} -> {}", before.len(), after.len());
+  }
+
   #[test]
   fn bound_video_memory_and_requests() {
     assert_eq!(capacity(3440, 1440), Ok(3440 * 1440 * 4));

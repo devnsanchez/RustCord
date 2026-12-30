@@ -14,7 +14,7 @@ type ScreenWindow = Window & typeof globalThis & {
 }
 
 /** RustCord panel. No devices are opened until the returned function is called. */
-export function nativeScreen(browser: Window = window) {
+export function nativeScreen(browser: Window = window, privatePackets = false) {
   const host = browser as ScreenWindow
   const bridge = host.chrome?.webview
   const core = host.__TAURI__?.core
@@ -189,7 +189,7 @@ export function nativeScreen(browser: Window = window) {
       try {
         const next = event.getBuffer()
         if (event.additionalData.rustcordResize) {
-          if (!raw && buffer && !replacement && next.byteLength > buffer.byteLength) {
+          if (!raw && buffer && !replacement && next.byteLength > 0 && next.byteLength !== buffer.byteLength) {
             replacement = next
             wakeResize?.()
           } else if (next !== buffer && next !== replacement) release(next)
@@ -208,7 +208,7 @@ export function nativeScreen(browser: Window = window) {
     }
 
     async function resize(length: number) {
-      if (!buffer || !Number.isSafeInteger(length) || length <= buffer.byteLength) throw failure()
+      if (!buffer || !Number.isSafeInteger(length) || length <= 0 || length === buffer.byteLength) throw failure()
       // Rust has stopped writing to the previous mapping. Accept only the
       // matching replacement, regardless of event / IPC delivery order.
       saved = undefined
@@ -311,6 +311,7 @@ export function nativeScreen(browser: Window = window) {
     }
 
     let lastTimestamp = -1, firstImage = -1
+    let transferable = privatePackets
     let saved: {data:ArrayBuffer, offset:number, width:number, height:number} | undefined
     async function readFrame(): Promise<boolean> {
       // Rust paces requests, writes exactly one image and does not touch the
@@ -330,6 +331,12 @@ export function nativeScreen(browser: Window = window) {
       if (!raw && (result instanceof ArrayBuffer || (Array.isArray(result) && result.length >= 12))) {
         raw = true
         saved = undefined
+      }
+      if (raw && buffer) {
+        // The worker has acknowledged binary transport. Drop the obsolete
+        // read-only view now, even when the stream stays open for hours.
+        release(buffer)
+        buffer = undefined
       }
       let data = buffer, offset = 0, width: number, height: number, audioBytes: number
       if (raw) {
@@ -374,7 +381,20 @@ export function nativeScreen(browser: Window = window) {
       }
       let frame: VideoFrame
       try {
-        frame = new host.VideoFrame(pixels, init)
+        // After priming, a private IPC packet has a single owner and its
+        // audio has already been consumed. Never detach a shared mapping,
+        // or an image still needed to prime a later WebRTC subscriber.
+        if (raw && !saved && transferable) {
+          try {
+            const options: VideoFrameBufferInit & { transfer: ArrayBuffer[] } = { ...init, transfer: [data] }
+            frame = new host.VideoFrame(pixels, options)
+            transferable = data.byteLength === 0
+          } catch (error) {
+            if (!data.byteLength) throw error
+            transferable = false
+            frame = new host.VideoFrame(pixels, init)
+          }
+        } else frame = new host.VideoFrame(pixels, init)
       } catch {
         // Some WebView2 builds refuse mapped backing stores in WebCodecs.
         // Retry with private memory, without asking for another capture.

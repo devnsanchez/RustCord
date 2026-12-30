@@ -1,16 +1,14 @@
-use include_flate::flate;
-
-flate!(static SPLASH: str from "./html/index.html");
-flate!(static EXTRA_CSS: str from "./html/extra.css");
+const SPLASH: &str = include_str!("../../html/index.html");
+const EXTRA_CSS: &str = include_str!("../../html/extra.css");
 
 #[tauri::command]
-pub fn get_index() -> String {
-  SPLASH.to_string()
+pub fn get_index() -> &'static str {
+  SPLASH
 }
 
 #[tauri::command]
-pub fn get_extra_css() -> String {
-  EXTRA_CSS.to_string()
+pub fn get_extra_css() -> &'static str {
+  EXTRA_CSS
 }
 
 #[cfg(test)]

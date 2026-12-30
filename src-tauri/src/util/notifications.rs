@@ -82,7 +82,7 @@ pub fn send_notification(
 
   icon_path.push_str(&tmp_file.to_str().unwrap_or_default().replace('\\', "/"));
 
-  send_notification_internal(app, title, body, icon_path.clone(), additional_data);
+  send_notification_internal(app, title, body, icon_path, additional_data);
 }
 
 fn send_notification_internal(
@@ -94,9 +94,9 @@ fn send_notification_internal(
 ) {
   #[cfg(target_os = "windows")]
   {
-    use crate::config::get_config;
-
-    if !is_windows_7() && !get_config().win7_style_notifications.unwrap_or(false) {
+    if !is_windows_7()
+      && !crate::config::with_config(|c| c.win7_style_notifications.unwrap_or(false))
+    {
       send_notification_internal_windows(app, title, body, icon_path, additional_data)
     } else {
       send_notification_internal_windows7(app, title, body, icon_path, additional_data)
@@ -185,7 +185,7 @@ fn send_notification_internal_windows(
     toast = toast.icon(&icon_path, IconCrop::Circular, "");
   }
 
-  let activation_data = additional_data.clone();
+  let activation_data = additional_data;
 
   toast = toast.on_activated(move |_action| {
     if let Some(win) = &win {
@@ -258,47 +258,44 @@ fn notification_count_inner(window: &tauri::WebviewWindow<crate::Runtime>, amoun
 
 #[cfg(target_os = "windows")]
 fn notification_count_inner(window: &tauri::WebviewWindow<crate::Runtime>, amount: i64) {
-  if amount == 0 {
-    window.set_overlay_icon(None).unwrap_or_default();
-  } else {
-    use include_flate::flate;
-    use tauri::image::Image;
+  window.set_overlay_icon(badge(amount)).unwrap_or_default();
+}
 
-    // Include icons
-    flate!(static ICO_SOME: [u8] from "./icons/notifications/some.png");
-    flate!(static ICO_1: [u8] from "./icons/notifications/1.png");
-    flate!(static ICO_2: [u8] from "./icons/notifications/2.png");
-    flate!(static ICO_3: [u8] from "./icons/notifications/3.png");
-    flate!(static ICO_4: [u8] from "./icons/notifications/4.png");
-    flate!(static ICO_5: [u8] from "./icons/notifications/5.png");
-    flate!(static ICO_6: [u8] from "./icons/notifications/6.png");
-    flate!(static ICO_7: [u8] from "./icons/notifications/7.png");
-    flate!(static ICO_8: [u8] from "./icons/notifications/8.png");
-    flate!(static ICO_9: [u8] from "./icons/notifications/9.png");
+// Decode at build time. Preserve the exact artwork and the legacy fallback.
+#[cfg(target_os = "windows")]
+fn badge(amount: i64) -> Option<tauri::image::Image<'static>> {
+  const N: usize = 48 * 48 * 4;
+  const BADGES: &[u8; 10 * N] = include_bytes!(concat!(env!("OUT_DIR"), "/badges.rgba"));
+  let index = match amount {
+    0 => return None,
+    -1 => 0,
+    1..=9 => amount as usize,
+    _ => 9,
+  };
+  Some(tauri::image::Image::new(
+    &BADGES[index * N..(index + 1) * N],
+    48,
+    48,
+  ))
+}
 
-    let ico = match amount {
-      -1 => ICO_SOME.as_ref(),
-      1 => ICO_1.as_ref(),
-      2 => ICO_2.as_ref(),
-      3 => ICO_3.as_ref(),
-      4 => ICO_4.as_ref(),
-      5 => ICO_5.as_ref(),
-      6 => ICO_6.as_ref(),
-      7 => ICO_7.as_ref(),
-      8 => ICO_8.as_ref(),
-      9 => ICO_9.as_ref(),
-      // more than 9, just stay at 9
-      _ => ICO_9.as_ref(),
-    };
-
-    let converted = Image::from_bytes(ico);
-
-    if let Ok(converted) = converted {
-      window.set_overlay_icon(Some(converted)).unwrap_or_default();
+#[cfg(all(test, target_os = "windows"))]
+#[test]
+fn badges_match_the_original_png_pixels() {
+  assert!(badge(0).is_none());
+  for i in [-1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, i64::MAX] {
+    let name = if i == -1 {
+      "some".to_owned()
     } else {
-      log!("Failed to convert notification icon: {:?}", converted.err());
-      window.set_overlay_icon(None).unwrap_or_default();
-    }
+      i.min(9).to_string()
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+      .join("icons/notifications")
+      .join(format!("{name}.png"));
+    let png = tauri::image::Image::from_path(path).unwrap();
+    let icon = badge(i).unwrap();
+    assert_eq!((icon.width(), icon.height()), (png.width(), png.height()));
+    assert_eq!(icon.rgba(), png.rgba());
   }
 }
 

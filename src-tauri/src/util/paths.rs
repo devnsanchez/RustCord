@@ -1,6 +1,6 @@
 use std::{fs, path::PathBuf};
 
-use crate::config::{default_config, get_config};
+use crate::config::{default_config, with_config};
 use crate::{args, log};
 
 fn create_if_not_exists(path: &PathBuf) {
@@ -193,7 +193,7 @@ pub fn is_plain_name(name: &str) -> bool {
 
 pub fn current_profile() -> String {
   args::get_profile()
-    .or_else(|| get_config().profile)
+    .or_else(|| with_config(|c| c.profile.clone()))
     .filter(|p| is_plain_name(p))
     .unwrap_or("default".to_string())
 }

@@ -1,6 +1,6 @@
 import { badPostMessagePatch, proxyFetch, proxyXHR, proxyAddEventListener, proxyOpen, proxyNotification } from './shared/recreate'
 import { extraCssChangeWatch, safemodeTimer } from './shared/ui'
-import { cssSanitize, fetchImage, isJson, waitForApp, waitForElm, saferEval, timeout } from './shared/util'
+import { cssSanitize, fetchImage, isJson, waitForApp, waitForElm, timeout } from './shared/util'
 import { waitForElmEx } from './shared/wait_elm'
 import { configureDisplayMedia } from './shared/display_media'
 import { nativeScreen } from './shared/native_screen'
@@ -50,13 +50,16 @@ window.Dorion = {
   extraCssChangeWatch()
   proxyOpen()
 
-  const platform = await window.__TAURI__.core.invoke('get_platform')
+  const { invoke } = window.__TAURI__.core
+  const startup = await invoke('rustcord_startup').catch(() => undefined)
+  const platform = startup?.platform ?? await invoke('get_platform')
   document.documentElement.setAttribute('data-dorion-platform', platform)
 
   if (platform === 'windows') {
-    const pick = nativeScreen()
-    if (pick && await window.__TAURI__.core.invoke('rustcord_screen_supported').catch(() => false))
-      Object.defineProperty(window.Dorion, 'nativeScreen', { value: pick })
+    if (startup?.native_screen ?? await invoke('rustcord_screen_supported').catch(() => false)) {
+      const pick = nativeScreen(window, startup?.private_packets === true)
+      if (pick) Object.defineProperty(window.Dorion, 'nativeScreen', { value: pick })
+    }
   }
 
   if (platform === 'linux') {
@@ -64,10 +67,9 @@ window.Dorion = {
     sdpCodecRewrite()
   }
 
-  const { invoke } = window.__TAURI__.core
   // Read once per navigation, including changes made since the last reload.
   // The host merges defaults and serializes the validated config.
-  window.__DORION_CONFIG__ = JSON.parse(await invoke('read_config_file'))
+  window.__DORION_CONFIG__ = startup?.config ?? JSON.parse(await invoke('read_config_file'))
 
   // Keep the user's selected themes in charge of the Discord shell.
   document.documentElement.toggleAttribute('data-rustcord-custom',
@@ -105,10 +107,10 @@ window.Dorion = {
     }],
   }
 
-  init(platform)
+  init(platform, startup?.version)
 })()
 
-async function init(platform: string) {
+async function init(platform: string, hostVersion?: string) {
   const { event, app } = window.__TAURI__
   const { invoke } = window.__TAURI__.core
 
@@ -118,12 +120,12 @@ async function init(platform: string) {
   await import('./rustcord/dist/menus.js')
   await invoke('load_plugins')
 
-  const version = await app.getVersion()
+  const version = hostVersion ?? await app.getVersion()
 
   await displayLoadingTop()
 
   // Start the safemode timer
-  safemodeTimer(
+  const stopWatching = safemodeTimer(
     document.querySelector('#loadingContainer #safemode') as HTMLDivElement
   )
 
@@ -144,22 +146,7 @@ async function init(platform: string) {
   event.listen('beforeunload', dispatchBeforeUnload)
   event.listen(event.TauriEvent.WINDOW_CLOSE_REQUESTED, dispatchBeforeUnload)
 
-  // Both functions insert their style placeholder before the first await.
-  // Read local themes while mod CSS is in flight, then apply in cascade order.
-  const [mods, themes] = await Promise.all([
-    handleClientModThemeInjection(), handleThemeInjection(platform)
-  ])
-  const themeJs = mods + themes
-
-  updateOverlay({
-    midtitle: 'Chargement de Discord…'
-  })
-
-  const injectionJs = await invoke('get_injection_js', {
-    themeJs,
-  })
-
-  saferEval(injectionJs)
+  await installStyles(platform)
 
   updateOverlay({
     midtitle: 'Prêt'
@@ -169,8 +156,11 @@ async function init(platform: string) {
   const loadingContainer = document.getElementById('loadingContainer')
   if (loadingContainer) {
     loadingContainer.style.opacity = '0'
-    setTimeout(() => loadingContainer.remove(), 200)
-  }
+    setTimeout(() => {
+      loadingContainer.remove()
+      stopWatching()
+    }, 200)
+  } else stopWatching()
 }
 
 function updateOverlay(toUpdate: { midtitle?: string, subtitle?: string }) {
@@ -182,37 +172,37 @@ function updateOverlay(toUpdate: { midtitle?: string, subtitle?: string }) {
   }
 }
 
-function styleString(contents: string, className: string) {
-  // This will use the DOM in a funky way to validate the css, then we make sure to fix up quotes
-  const cleanContents = cssSanitize(contents)?.replaceAll('\\"', '\'')
-
-  return `;(() => {
-    const ts = document.querySelector('#${className}')
-    ts.textContent = ${JSON.stringify(cleanContents ?? '')}
-
-    console.log('[Theme Loader] Appending Styles to ${className}')
-  })()`
+function decodeStyles(packet: ArrayBuffer | number[]): [string, string] {
+  const buffer = Array.isArray(packet) ? Uint8Array.from(packet).buffer : packet
+  const end = buffer.byteLength - 4
+  if (end < 0) throw RangeError('Missing stylesheet boundary')
+  const boundary = new DataView(buffer).getUint32(end, true)
+  if (boundary > end) throw RangeError('Invalid stylesheet boundary')
+  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+  return [
+    decoder.decode(new Uint8Array(buffer, boundary, end - boundary)),
+    decoder.decode(new Uint8Array(buffer, 0, boundary))
+  ]
 }
 
-async function handleThemeInjection(platform: string) {
+async function loadStyles(platform: string, custom: boolean): Promise<[string, string]> {
   const { invoke } = window.__TAURI__.core
+  if (platform === 'windows') {
+    try {
+      return decodeStyles(await invoke('rustcord_startup_styles'))
+    } catch (e) {
+      // Older hosts may only support the separate public style commands.
+      console.error(e)
+    }
+  }
+  return Promise.all([invoke('load_mods_css'), custom ? loadTheme(platform) : ''])
+}
 
-  // This needs to exist for hot-switching to work
-  const ts = document.createElement('style')
-  ts.id = 'dorion-theme'
-  document.body.appendChild(ts)
-
-  if (!window.__DORION_CONFIG__?.themes?.some((name: string) => name && name !== 'none')) return ''
-
-  updateOverlay({
-    midtitle: 'Chargement du thème…'
-  })
-
-  // Windows can reorder imports before returning the CSS. No need to send
-  // the entire stylesheet back to the client for a second pass.
+async function loadTheme(platform: string) {
+  const { invoke } = window.__TAURI__.core
   const windows = platform === 'windows'
   const themeContents = await invoke('get_themes', { localize: windows }).catch(e => console.error(e)) || ''
-  if (windows) return styleString(themeContents, 'dorion-theme')
+  if (windows) return themeContents
 
   updateOverlay({
     midtitle: 'Préparation du thème…'
@@ -224,29 +214,35 @@ async function handleThemeInjection(platform: string) {
   const themeName = themeNames.join('').substring(0, 254)
 
   // Other platforms still use the name as a cache key.
-  const localized = await invoke('localize_imports', {
+  return invoke('localize_imports', {
     css: themeContents,
     name: themeName
   })
 
-  return styleString(localized, 'dorion-theme')
 }
 
-async function handleClientModThemeInjection() {
-  const { invoke } = window.__TAURI__.core
+async function installStyles(platform: string) {
+  // Keep the two hot-switch targets in cascade order, even without a theme.
+  const mods = document.createElement('style')
+  const theme = document.createElement('style')
+  mods.id = 'dorion-client-mods-themes'
+  theme.id = 'dorion-theme'
+  document.body.append(mods, theme)
 
-  const ts = document.createElement('style')
-  ts.id = 'dorion-client-mods-themes'
-  document.body.appendChild(ts)
-
+  const custom = window.__DORION_CONFIG__?.themes?.some((name: string) => name && name !== 'none') ?? false
   updateOverlay({
-    midtitle: 'Chargement des styles…'
+    midtitle: custom ? 'Chargement du thème…' : 'Chargement des styles…'
   })
+  const [modCss, themeCss] = await loadStyles(platform, custom)
+  const clean = (css: string) => css ? cssSanitize(css)?.replaceAll('\\"', '\'') ?? '' : ''
+  const modText = clean(modCss)
+  const themeText = custom ? clean(themeCss) : ''
 
-  // Get the initial theme
-  const themeContents = await invoke('load_mods_css')
-
-  return styleString(themeContents, 'dorion-client-mods-themes')
+  updateOverlay({ midtitle: 'Chargement de Discord…' })
+  // esbuild bundles this module locally. CSS never enters JS source or eval.
+  await import('./postinject')
+  mods.textContent = modText
+  if (custom) theme.textContent = themeText
 }
 
 /**

@@ -155,7 +155,8 @@ pub fn set_tray_icon(app: AppHandle<crate::Runtime>, event: String) {
   };
 
   // Successive unread counts and voice events often map to the same icon.
-  if TRAY_STATE.load(Ordering::Relaxed) == tray_icon.get_usize() {
+  let previous = TRAY_STATE.load(Ordering::Relaxed);
+  if previous == tray_icon.get_usize() {
     return;
   }
   let Some(tray) = app.tray_by_id("main") else {
@@ -170,7 +171,11 @@ pub fn set_tray_icon(app: AppHandle<crate::Runtime>, event: String) {
   };
 
   if tray.set_icon(Some(icon)).is_ok() {
-    TRAY_STATE.store(tray_icon.get_usize(), Ordering::Relaxed);
+    TRAY_STATE.store(tray_icon.get_usize(), Ordering::Release);
+    #[cfg(windows)]
+    if TrayIcon::from_usize(previous).is_overwrite() != tray_icon.is_overwrite() {
+      crate::window::background::communication_changed(&app, !tray_icon.is_overwrite());
+    }
   }
 }
 
@@ -199,7 +204,7 @@ pub fn create_tray(app: &AppHandle<crate::Runtime>) -> Result<(), tauri::Error> 
   #[cfg(windows)]
   { menu = menu.item(&update_item); }
   menu = menu.items(&[&reload_item, &restart_item, &quit_item]);
-  if config::get_config().multi_instance.unwrap_or(false) {
+  if config::with_config(|c| c.multi_instance.unwrap_or(false)) {
     menu = menu.item(&new_window_item);
   }
 

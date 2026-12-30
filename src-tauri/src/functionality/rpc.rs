@@ -11,7 +11,7 @@ use tauri::{Emitter, Listener};
 use window_titles::ConnectionTrait;
 
 use crate::{
-  config::get_config, log, util::http::blocking_client, util::paths::custom_detectables_path,
+  config::with_config, log, util::http::blocking_client, util::paths::custom_detectables_path,
 };
 
 // We keep track of this A) To not spam enable and B) to allow for the user to manually disable without it being re-enabled automatically
@@ -61,6 +61,60 @@ pub fn append_to_local(detectables: Vec<DetectableActivity>) {
   .unwrap_or_default();
 }
 
+// rsRPC 0.29 build_ac_patterns only indexes non-launcher executables.
+// Stream the public catalogue one record at a time and preserve every byte
+// of the entries that can match, including alternate names and arguments.
+// The user's local additions never go through this filter.
+fn scan_catalog(reader: impl std::io::Read) -> Result<String, serde_json::Error> {
+  use serde::{
+    Deserialize, Deserializer,
+    de::{SeqAccess, Visitor},
+  };
+  use serde_json::value::RawValue;
+  #[derive(Deserialize)]
+  struct Entry {
+    executables: Option<Vec<Program>>,
+  }
+  #[derive(Deserialize)]
+  struct Program {
+    is_launcher: bool,
+  }
+  struct Catalog;
+  impl<'de> Visitor<'de> for Catalog {
+    type Value = String;
+    fn expecting(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
+      out.write_str("an array of Discord applications")
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+      let mut output = String::from("[");
+      while let Some(raw) = seq.next_element::<Box<RawValue>>()? {
+        // On schema changes defer to rsRPC's own deserializer.
+        if let Ok(entry) = serde_json::from_str::<Entry>(raw.get())
+          && entry
+            .executables
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .all(|e| e.is_launcher)
+        {
+          continue;
+        }
+        if output.len() != 1 {
+          output.push(',');
+        }
+        output.push_str(raw.get());
+      }
+      output.push(']');
+      output.shrink_to_fit();
+      Ok(output)
+    }
+  }
+  let mut json = serde_json::Deserializer::from_reader(std::io::BufReader::new(reader));
+  let output = json.deserialize_seq(Catalog)?;
+  json.end()?;
+  Ok(output)
+}
+
 pub fn start_rpc_server(win: tauri::WebviewWindow<crate::Runtime>) {
   #[cfg(debug_assertions)]
   unsafe {
@@ -71,7 +125,7 @@ pub fn start_rpc_server(win: tauri::WebviewWindow<crate::Runtime>) {
     .get("https://discord.com/api/v9/applications/detectable")
     .send()
   {
-    Ok(resp) => match resp.text() {
+    Ok(resp) => match scan_catalog(resp) {
       Ok(text) => text,
       Err(e) => {
         log!("Failed to read detectable.json response: {:?}", e);
@@ -84,14 +138,13 @@ pub fn start_rpc_server(win: tauri::WebviewWindow<crate::Runtime>) {
     }
   };
 
-  let config = get_config();
-  let rpc_config = RPCConfig {
+  let rpc_config = with_config(|config| RPCConfig {
     enable_process_scanner: config.rpc_process_scanner.unwrap_or(true),
     enable_ipc_connector: config.rpc_ipc_connector.unwrap_or(true),
     enable_websocket_connector: config.rpc_websocket_connector.unwrap_or(true),
     enable_secondary_events: config.rpc_secondary_events.unwrap_or(true),
     port: config.rpc_port.unwrap_or(1337),
-  };
+  });
   let server = match RPCServer::from_json_str(detectable, rpc_config) {
     Ok(server) => Arc::new(Mutex::new(server)),
     Err(e) => {
@@ -180,7 +233,7 @@ pub fn start_rpc_server(win: tauri::WebviewWindow<crate::Runtime>) {
     .unwrap_or_default();
   });
 
-  if get_config().streamer_mode_detection.unwrap_or(false) {
+  if with_config(|c| c.streamer_mode_detection.unwrap_or(false)) {
     server
       .lock()
       .unwrap()
@@ -271,4 +324,37 @@ pub fn get_windows() -> Vec<Window> {
     .collect();
 
   windows
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn public_catalog_preserves_every_matchable_entry_in_order() {
+    let inert = r#"{"id":"0","hook":false,"name":"launcher","executables":[{"is_launcher":true,"name":"a.exe","os":"win32"}]}"#;
+    let mixed = r#"{"id":"1","name":"Édition 🦀","hook":true,"executables":[{"is_launcher":true,"name":"a.exe","os":"win32"},{"is_launcher":false,"name":">java","os":"win32","arguments":"game.main"}]}"#;
+    let second = r#"{"id":"2","name":"Two","hook":false,"executables":[{"is_launcher":false,"name":"b","os":"linux"}]}"#;
+    let input = format!(
+      "[{}{mixed},{{\"executables\":null}},{{\"executables\":[]}},{{}},{second}]",
+      format!("{inert},").repeat(2048)
+    );
+    let output = scan_catalog(input.as_bytes()).unwrap();
+    assert_eq!(output, format!("[{mixed},{second}]"));
+    let entries: Vec<DetectableActivity> = serde_json::from_str(&output).unwrap();
+    assert_eq!(
+      entries[0].executables.as_ref().unwrap()[1]
+        .arguments
+        .as_deref(),
+      Some("game.main")
+    );
+    assert_eq!(scan_catalog(b"[]".as_slice()).unwrap(), "[]");
+    assert!(scan_catalog(b"[{}] trailing".as_slice()).is_err());
+    assert!(scan_catalog(b"[".as_slice()).is_err());
+    println!(
+      "synthetic RPC catalog bytes {} -> {}",
+      input.len(),
+      output.len()
+    );
+  }
 }

@@ -49,6 +49,18 @@ for (const [local, remote, state, message] of [
     });
 }
 
+test("La version native suffit sans charger la page dans la WebView", async () => {
+    const calls = [];
+    const window = {GLOBAL_ENV: { BUILD_NUMBER: 700817 }, __TAURI__: {core: {
+        invoke(name) {calls.push(name); return Promise.resolve("700818");}
+    }}};
+    const check = runInNewContext(source.slice(from, to) + "\ncheckDiscordVersion", {window});
+    const status = {dataset: {}, setAttribute() {}};
+    await check({}, status, {});
+    assert.deepEqual(calls, ["rustcord_discord_build"]);
+    assert.equal(status.dataset.state, "available");
+});
+
 for (const mode of ["missing","voice","video","idle","cross-check","store-error"]) {
     test("Arrêt de mise à jour · " + mode, () => {
         const stores = {

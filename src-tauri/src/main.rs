@@ -17,7 +17,7 @@ use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 use config::{Config, get_config, set_config};
 use injection::{
   client_mod::{self, load_mods_js},
-  injection_runner::{self, PREINJECT},
+  injection_runner,
   local_html, plugin, theme,
 };
 use processors::{css_preprocess, js_preprocess};
@@ -108,6 +108,35 @@ fn git_hash() -> String {
 #[tauri::command]
 fn should_disable_plugins() -> bool {
   args::is_safemode()
+}
+
+#[derive(serde::Serialize)]
+struct Startup {
+  platform: &'static str,
+  version: &'static str,
+  config: Config,
+  native_screen: bool,
+  private_packets: bool,
+}
+
+// One typed response instead of a JSON string inside JSON and separate
+// platform, screen support and version calls. Keep public plugin commands.
+#[tauri::command]
+fn rustcord_startup(window: tauri::WebviewWindow<Runtime>) -> Result<Startup, ()> {
+  #[cfg(not(target_os = "windows"))]
+  let _ = window;
+  Ok(Startup {
+    platform: helpers::get_platform(),
+    version: env!("CARGO_PKG_VERSION"),
+    config: Config::from_file(util::paths::get_config_file()).map_err(|_| ())?,
+    // screen::packet returns a new Vec for every binary IPC reply. Only
+    // these private packets can be consumed by WebCodecs through transfer.
+    private_packets: cfg!(target_os = "windows"),
+    #[cfg(target_os = "windows")]
+    native_screen: screen::rustcord_screen_supported(window),
+    #[cfg(not(target_os = "windows"))]
+    native_screen: false,
+  })
 }
 
 fn main() {
@@ -345,6 +374,7 @@ fn main() {
       #[cfg(target_os = "windows")]
       screen::rustcord_screen_stop,
       should_disable_plugins,
+      rustcord_startup,
       git_hash,
       functionality::extension::extension_injected,
       functionality::window::minimize,
@@ -365,11 +395,14 @@ fn main() {
       plugin::get_plugin_import_urls,
       client_mod::available_mods,
       client_mod::load_mods_css,
+      #[cfg(target_os = "windows")]
+      client_mod::rustcord_startup_styles,
       profiles::get_profile_list,
       profiles::get_current_profile_folder,
       profiles::create_profile,
       profiles::delete_profile,
       release::rustcord_update,
+      release::rustcord_discord_build,
       release::rustcord_exit_for_update,
       #[cfg(feature = "rpc")]
       #[cfg(not(target_os = "macos"))]
@@ -439,7 +472,7 @@ fn main() {
       }
       tauri::WindowEvent::CloseRequested { api, .. } => {
         // Just hide the window if the config calls for it
-        if functionality::window::close_to_tray(window.label(), get_config().sys_tray) {
+        if functionality::window::close_to_tray(window.label(), config::with_config(|c| c.sys_tray)) {
           // https://github.com/tauri-apps/tauri/issues/3084#issuecomment-1477675840
           #[cfg(target_os = "macos")]
           tauri::AppHandle::<crate::Runtime>::hide(window.app_handle()).unwrap_or_default();
@@ -514,21 +547,20 @@ fn main() {
       let init_script = if args::is_safemode() {
         "".to_string()
       } else {
-        // Preinject is bundled with "use strict" so we put it in it's own function to prevent potential client mod issues
-        let client_mods = load_mods_js();
-        let preinject = PREINJECT.as_str();
-        format!("console.log(window.location);if(window.__DORION_INIT__) {{throw new Error('Dorion already began initializing');}} window.__DORION_INIT__ = true; {preinject};{client_mods}")
+        injection_runner::bootstrap(load_mods_js())
       };
 
+      #[cfg(not(target_os = "macos"))]
+      let popout_init = (!init_script.is_empty())
+        .then(|| injection_runner::PopoutScript::new(&init_script));
       if !init_script.is_empty() {
-        win = win.initialization_script(init_script.as_str());
+        win = win.initialization_script(init_script);
       }
 
       #[cfg(not(target_os = "macos"))]
       {
         let app_handle = app.handle().clone();
         // Popouts get the injection script too
-        let popout_init = init_script;
         win = win.on_new_window(move |url, features| {
           let label = format!("popout-{}", POPOUT_COUNTER.fetch_add(1, Ordering::Relaxed));
           let app_handle = app_handle.clone();
@@ -544,14 +576,21 @@ fn main() {
             .background_color(tauri::window::Color(17, 20, 25, 255))
             .window_features(features);
 
-          if !popout_init.is_empty() {
-            builder = builder.initialization_script(popout_init.clone());
+          if let Some(script) = &popout_init {
+            let Ok(script) = script.restore() else {
+              log!("Cannot restore the detached window script");
+              return NewWindowResponse::Deny;
+            };
+            builder = builder.initialization_script(script);
           }
 
           match builder.build() {
             Ok(popout) => {
               #[cfg(target_os = "windows")]
-              window::frame::apply(&popout);
+              {
+                window::frame::apply(&popout);
+                window::background::watch_popout(&popout);
+              }
               NewWindowResponse::Create { window: popout }
             }
             Err(e) => {

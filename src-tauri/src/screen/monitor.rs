@@ -4,6 +4,7 @@
 //! No display is opened here until consent and the first frame request.
 use super::{
   FrameRate, pixels,
+  readback::Readback,
   sources::{Source, Target},
   windows as wgc,
 };
@@ -188,11 +189,6 @@ impl Layout {
   }
 }
 
-struct Staging {
-  texture: ID3D11Texture2D,
-  layout: Layout,
-}
-
 // DXGI can report a hardware pointer update without a new desktop bitmap.
 // Only skip an unambiguous duplicate after a complete image was staged.
 fn pointer_only(info: &DXGI_OUTDUPL_FRAME_INFO) -> bool {
@@ -205,7 +201,9 @@ fn pointer_only(info: &DXGI_OUTDUPL_FRAME_INFO) -> bool {
 
 pub(super) struct Desktop {
   duplication: IDXGIOutputDuplication,
-  staging: Option<Staging>,
+  staging: Readback<ID3D11Texture2D>,
+  // Keep the last complete layout even while the readback cache is empty.
+  layout: Option<Layout>,
   pending: bool,
   context: ID3D11DeviceContext,
   device: ID3D11Device,
@@ -214,7 +212,6 @@ pub(super) struct Desktop {
   source: Source,
   size: SizeInt32,
   rotation: DXGI_MODE_ROTATION,
-  scratch: Vec<u8>,
 }
 
 impl Desktop {
@@ -252,7 +249,8 @@ impl Desktop {
       source.verify_screen()?;
       let reader = Self {
         duplication,
-        staging: None,
+        staging: Readback::new(None),
+        layout: None,
         pending: false,
         context,
         device,
@@ -261,7 +259,6 @@ impl Desktop {
         source,
         size,
         rotation,
-        scratch: Vec::new(),
       };
       reader.verify()?;
       Ok(reader)
@@ -308,25 +305,28 @@ impl Desktop {
     // SAFETY: a successful AcquireNextFrame pins this single BGRA surface.
     unsafe { texture.GetDesc(&mut desc) };
     let layout = Layout::from_texture(&desc, self.rotation)?;
-    if self.staging.as_ref().is_none_or(|s| s.layout != layout) {
-      let texture = wgc::staging_texture_for(&self.device, layout.raw, layout.format)?;
-      self.staging = Some(Staging { texture, layout });
+    if self.layout != Some(layout) {
+      self.staging = Readback::new(None);
     } else if pointer_only(&info) {
       // The PCM reader, periodic refresh and live quality changes still run.
       self.verify()?;
       frame.release()?;
       return Ok(self.size);
     }
-    let staging = self.staging.as_ref().ok_or(E_POINTER)?;
     self.verify()?;
+    self
+      .staging
+      .prepare(|| wgc::staging_texture_for(&self.device, layout.raw, layout.format))?;
+    let staging = self.staging.get().ok_or(E_POINTER)?;
     // SAFETY: both resources belong to this device. Subresource zero has the
     // exact format/extent checked above, even with multiple mips or slices.
     unsafe {
       self
         .context
-        .CopySubresourceRegion(&staging.texture, 0, 0, 0, 0, &texture, 0, None);
+        .CopySubresourceRegion(staging, 0, 0, 0, 0, &texture, 0, None);
     }
     frame.release()?;
+    self.layout = Some(layout);
     self.size = layout.display;
     self.pending = true;
     Ok(self.size)
@@ -334,9 +334,11 @@ impl Desktop {
 
   fn read(&mut self, out: &mut [u8]) -> Result<Option<(u32, u32)>> {
     if !self.pending {
+      self.staging.idle(std::time::Instant::now());
       return Ok(None);
     }
-    let stage = self.staging.as_ref().ok_or(E_POINTER)?;
+    let texture = self.staging.get().ok_or(E_POINTER)?;
+    let layout = self.layout.ok_or(E_POINTER)?;
     self.verify()?;
     // SAFETY: Map synchronizes the staged copy. The RAII guard pairs each
     // successful map with one unmap, including early exits.
@@ -344,10 +346,10 @@ impl Desktop {
       let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
       self
         .context
-        .Map(&stage.texture, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-      let mapping = Mapping(&self.context, &stage.texture);
+        .Map(texture, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+      let mapping = Mapping(&self.context, texture);
       self.device.GetDeviceRemovedReason()?;
-      copy_mapped(&mapped, stage.layout, self.rotation, out, &mut self.scratch)?;
+      copy_mapped(&mapped, layout, self.rotation, out)?;
       drop(mapping);
       self.device.GetDeviceRemovedReason()?;
     }
@@ -355,6 +357,9 @@ impl Desktop {
     Ok(Some((self.size.Width as u32, self.size.Height as u32)))
   }
 }
+
+const TILE_SIDE: usize = 64;
+type RotationTile = [[u8; TILE_SIDE * 4]; TILE_SIDE];
 
 // SAFETY: caller keeps the staging texture mapped for read and supplies its
 // checked dimensions. Never treat potentially uninitialized pitch padding as
@@ -364,7 +369,6 @@ unsafe fn copy_mapped(
   layout: Layout,
   rotation: DXGI_MODE_ROTATION,
   out: &mut [u8],
-  scratch: &mut Vec<u8>,
 ) -> Result<()> {
   let total =
     super::capacity(layout.raw.Width, layout.raw.Height).map_err(|_| Error::from(E_BOUNDS))?;
@@ -372,7 +376,8 @@ unsafe fn copy_mapped(
   let out = out.get_mut(..total).ok_or(E_BOUNDS)?;
   let pitch = mapped.RowPitch as usize;
   let row = width as usize * 4;
-  let active = width as usize * pixels::pixel_bytes(layout.format)?;
+  let stride = pixels::pixel_bytes(layout.format)?;
+  let active = width as usize * stride;
   if mapped.pData.is_null() || pitch < active || pitch > isize::MAX as usize / height as usize {
     return Err(E_FAIL.into());
   }
@@ -382,28 +387,50 @@ unsafe fn copy_mapped(
     let src = unsafe { std::slice::from_raw_parts(base, total) };
     return pixels::copy_bgra(src, row, width, height, rotation, out);
   }
-  let rotate = !matches!(
-    rotation,
-    DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED
-  );
-  let dest = if rotate {
-    if scratch.len() != total {
-      scratch
-        .try_reserve_exact(total.saturating_sub(scratch.len()))
-        .map_err(|_| E_BOUNDS)?;
-      scratch.resize(total, 0);
+  match rotation {
+    DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED | DXGI_MODE_ROTATION_ROTATE180 => {
+      let reverse = rotation == DXGI_MODE_ROTATION_ROTATE180;
+      for (y, dest) in out.chunks_exact_mut(row).enumerate() {
+        let line = if reverse { height as usize - 1 - y } else { y };
+        // SAFETY: checked row size and span. No padding or extra lines copied.
+        let src = unsafe { std::slice::from_raw_parts(base.add(line * pitch), active) };
+        pixels::convert_row(layout.format, src, dest)?;
+        if reverse {
+          dest.as_chunks_mut::<4>().0.reverse();
+        }
+      }
     }
-    scratch.as_mut_slice()
-  } else {
-    &mut *out
-  };
-  for (y, dest) in dest.chunks_exact_mut(row).enumerate() {
-    // SAFETY: checked row size and span. No padding or extra lines copied.
-    let src = unsafe { std::slice::from_raw_parts(base.add(y * pitch), active) };
-    pixels::convert_row(layout.format, src, dest)?;
-  }
-  if rotate {
-    pixels::copy_bgra(scratch, row, width, height, rotation, out)?;
+    DXGI_MODE_ROTATION_ROTATE90 | DXGI_MODE_ROTATION_ROTATE270 => {
+      // A 16 KiB tile keeps both reads and writes local. Convert only active
+      // source bytes, then transpose directly into the final buffer.
+      let mut tile: RotationTile = [[0; TILE_SIDE * 4]; TILE_SIDE];
+      let clockwise = rotation == DXGI_MODE_ROTATION_ROTATE90;
+      let (w, h) = (width as usize, height as usize);
+      let dst = out.as_chunks_mut::<4>().0;
+      for y in (0..h).step_by(TILE_SIDE) {
+        let lines = TILE_SIDE.min(h - y);
+        for x in (0..w).step_by(TILE_SIDE) {
+          let count = TILE_SIDE.min(w - x);
+          let out_y = if clockwise { x } else { w - x - count };
+          for (i, buf) in tile[..lines].iter_mut().enumerate() {
+            let line = if clockwise { h - 1 - y - i } else { y + i };
+            // SAFETY: this tile spans only active pixels of a mapped row.
+            let src = unsafe {
+              std::slice::from_raw_parts(base.add(line * pitch + x * stride), count * stride)
+            };
+            pixels::convert_row(layout.format, src, &mut buf[..count * 4])?;
+          }
+          let rows = dst[out_y * h..(out_y + count) * h].chunks_exact_mut(h);
+          for (i, dest) in rows.enumerate() {
+            let col = if clockwise { i } else { count - i - 1 };
+            for (out, src) in dest[y..y + lines].iter_mut().zip(&tile) {
+              *out = src.as_chunks::<4>().0[col];
+            }
+          }
+        }
+      }
+    }
+    _ => return Err(E_INVALIDARG.into()),
   }
   Ok(())
 }
@@ -511,6 +538,45 @@ mod tests {
   }
 
   #[test]
+  fn rotated_static_refresh_and_new_pixels_survive_idle_reclamation() {
+    use std::time::{Duration, Instant};
+    let rotation = DXGI_MODE_ROTATION_ROTATE90;
+    let layout = Layout::from_texture(&texture(3, 2), rotation).unwrap();
+    let mut scratch = Readback::new(None);
+    let mut video = [0x99; 28];
+    let start = Instant::now();
+    for (second, offset) in [(0, 0u8), (40, 10)] {
+      scratch
+        .prepare::<()>(|| Ok([1u8, 2, 3, 4, 5, 6].map(|n| [n + offset; 4])))
+        .unwrap();
+      let pixels = scratch.get().unwrap();
+      let mapped = D3D11_MAPPED_SUBRESOURCE {
+        pData: pixels.as_ptr().cast_mut().cast(),
+        RowPitch: 12,
+        DepthPitch: 24,
+      };
+      // SAFETY: immutable 3x2 synthetic array, valid for the entire read.
+      unsafe { copy_mapped(&mapped, layout, rotation, &mut video) }.unwrap();
+      let now = start + Duration::from_secs(second);
+      scratch.idle(now);
+      scratch.idle(now + Duration::from_secs(3));
+      assert!(scratch.get().is_none());
+      let dimensions = Some((layout.display.Width as u32, layout.display.Height as u32));
+      assert_eq!(
+        super::super::repeat_frame(dimensions, false, Duration::from_secs(1)),
+        Some((2, 3))
+      );
+      let mut compact = [0x77; 28];
+      super::super::compact_frame(&video, &mut compact, 24);
+      assert_eq!(
+        compact[..24],
+        [4, 1, 5, 2, 6, 3].map(|n| [n + offset; 4]).concat()
+      );
+      assert_eq!(compact[24..], [0; 4]);
+    }
+  }
+
+  #[test]
   fn physical_surface_sizes_are_independent_of_monitor_coordinates() {
     // At 150% scaling the old 2560x1440 estimate was too small for 4K.
     let budget = super::super::capacity(2560, 1440).unwrap();
@@ -580,32 +646,72 @@ mod tests {
       DepthPitch: rows.len() as u32,
     };
     let mut out = [0xaa; 12];
-    let mut scratch = vec![];
     // SAFETY: local fixture only. Last row ends immediately after its pixels.
     unsafe {
-      copy_mapped(
-        &mapping,
-        layout,
-        DXGI_MODE_ROTATION_IDENTITY,
-        &mut out,
-        &mut scratch,
-      )
-      .unwrap();
+      copy_mapped(&mapping, layout, DXGI_MODE_ROTATION_IDENTITY, &mut out).unwrap();
       assert_eq!(
         out,
         [0, 0, 255, 255, 255, 0, 0, 255, 0xaa, 0xaa, 0xaa, 0xaa]
       );
       mapping.RowPitch = 4;
-      assert!(
-        copy_mapped(
-          &mapping,
-          layout,
-          DXGI_MODE_ROTATION_IDENTITY,
-          &mut out,
-          &mut scratch
-        )
-        .is_err()
-      );
+      assert!(copy_mapped(&mapping, layout, DXGI_MODE_ROTATION_IDENTITY, &mut out).is_err());
+    }
+  }
+
+  #[test]
+  fn tiled_conversion_matches_full_frame_for_padded_and_partial_tiles() {
+    use ::windows::Win32::Graphics::Dxgi::Common::{
+      DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+    };
+    assert_eq!(std::mem::size_of::<RotationTile>(), 16 * 1024);
+    for (w, h) in [(1, 1), (1, 65), (67, 1), (64, 64), (131, 69)] {
+      for format in [
+        DXGI_FORMAT_B8G8R8A8_UNORM,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_R10G10B10A2_UNORM,
+        DXGI_FORMAT_R16G16B16A16_FLOAT,
+      ] {
+        let mut desc = texture(w as u32, h as u32);
+        desc.Format = format;
+        let active = w * pixels::pixel_bytes(format).unwrap();
+        for pad in [0, 7] {
+          let pitch = active + pad;
+          // Last row ends at its last pixel. No access to trailing padding.
+          let mut data: Vec<u8> = (0..pitch * h - pad).map(|i| (i % 251) as u8).collect();
+          let mut packed = vec![0u8; w * h * 4];
+          for (input, row) in data.chunks(pitch).zip(packed.chunks_exact_mut(w * 4)) {
+            pixels::convert_row(format, &input[..active], row).unwrap();
+          }
+          let mapped = D3D11_MAPPED_SUBRESOURCE {
+            pData: data.as_mut_ptr().cast(),
+            RowPitch: pitch as u32,
+            DepthPitch: data.len() as u32,
+          };
+          for rotation in [
+            DXGI_MODE_ROTATION_UNSPECIFIED,
+            DXGI_MODE_ROTATION_IDENTITY,
+            DXGI_MODE_ROTATION_ROTATE90,
+            DXGI_MODE_ROTATION_ROTATE180,
+            DXGI_MODE_ROTATION_ROTATE270,
+          ] {
+            let layout = Layout::from_texture(&desc, rotation).unwrap();
+            let mut expected = vec![0xaa; packed.len() + 16];
+            let mut out = expected.clone();
+            pixels::copy_bgra(
+              &packed,
+              w * 4,
+              desc.Width,
+              desc.Height,
+              rotation,
+              &mut expected,
+            )
+            .unwrap();
+            // SAFETY: mapped references the synthetic allocation above.
+            unsafe { copy_mapped(&mapped, layout, rotation, &mut out) }.unwrap();
+            assert_eq!(out, expected, "{w}x{h} {format:?} pad={pad} {rotation:?}");
+          }
+        }
+      }
     }
   }
 
@@ -636,7 +742,6 @@ mod tests {
       display: size,
       format: DXGI_FORMAT_B8G8R8A8_UNORM,
     };
-    let mut scratch = Vec::new();
     for pitch in [12, 16] {
       let mut pixels = vec![0xff; pitch * 2];
       for i in 0..6 {
@@ -651,22 +756,15 @@ mod tests {
       };
       // SAFETY: only the local vector above, no capture, device or monitor.
       unsafe {
-        copy_mapped(&mapping, layout, rotation, &mut out, &mut scratch).unwrap();
+        copy_mapped(&mapping, layout, rotation, &mut out).unwrap();
         assert_eq!(out[..24], [4, 1, 5, 2, 6, 3].map(|b| [b; 4]).concat());
-        copy_mapped(
-          &mapping,
-          layout,
-          DXGI_MODE_ROTATION_IDENTITY,
-          &mut out,
-          &mut scratch,
-        )
-        .unwrap();
+        copy_mapped(&mapping, layout, DXGI_MODE_ROTATION_IDENTITY, &mut out).unwrap();
         assert_eq!(out[..24], [1, 2, 3, 4, 5, 6].map(|b| [b; 4]).concat());
         assert_eq!(out[24..], [0x88; 4]);
         let old = out;
-        assert!(copy_mapped(&mapping, layout, rotation, &mut out[..23], &mut scratch).is_err());
+        assert!(copy_mapped(&mapping, layout, rotation, &mut out[..23]).is_err());
         mapping.RowPitch = 11;
-        assert!(copy_mapped(&mapping, layout, rotation, &mut out, &mut scratch).is_err());
+        assert!(copy_mapped(&mapping, layout, rotation, &mut out).is_err());
         assert_eq!(out, old);
       }
     }

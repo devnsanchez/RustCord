@@ -13,6 +13,72 @@ use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 type Window = tauri::WebviewWindow<crate::Runtime>;
 static STARTED: OnceLock<u64> = OnceLock::new();
 
+// Inspect the public HTML incrementally. Never buffer the document, forward
+// cookies, accept a caller-supplied URL or follow redirects. When a WebView
+// proxy is configured, keep the request inside that WebView.
+#[derive(Default)]
+struct BuildNumber {
+  matched: usize,
+  digits: String,
+}
+
+impl BuildNumber {
+  const FIELD: &[u8] = b"\"BUILD_NUMBER\"";
+
+  fn push(&mut self, data: &[u8]) -> Option<String> {
+    let n = Self::FIELD.len();
+    for &byte in data {
+      if self.matched < n && byte == Self::FIELD[self.matched] {
+        self.matched += 1;
+      } else if (self.matched == n || self.matched == n + 1) && byte.is_ascii_whitespace() {
+        continue;
+      } else if (self.matched == n && byte == b':') || (self.matched == n + 1 && byte == b'"') {
+        self.matched += 1;
+      } else if self.matched > n && byte.is_ascii_digit() {
+        self.matched = n + 2;
+        if self.digits.len() < 13 {
+          self.digits.push(char::from(byte));
+        }
+      } else if !self.digits.is_empty() {
+        return Some(std::mem::take(&mut self.digits));
+      } else {
+        self.matched = usize::from(byte == b'"');
+      }
+    }
+    None
+  }
+}
+
+#[tauri::command]
+pub async fn rustcord_discord_build(win: Window) -> Option<String> {
+  if win.label() != "main"
+    || crate::args::get_proxy().is_some()
+    || crate::config::with_config(|c| c.proxy_uri.as_ref().is_some_and(|s| !s.is_empty()))
+  {
+    return None;
+  }
+  let mut response = reqwest::Client::builder()
+    .redirect(reqwest::redirect::Policy::none())
+    .timeout(Duration::from_secs(9))
+    .build()
+    .ok()?
+    .get("https://discord.com/app")
+    .header(reqwest::header::CACHE_CONTROL, "no-store")
+    .send()
+    .await
+    .ok()?;
+  if !response.status().is_success() {
+    return None;
+  }
+  let mut field = BuildNumber::default();
+  while let Some(chunk) = response.chunk().await.ok()? {
+    if let Some(value) = field.push(&chunk) {
+      return (4..=12).contains(&value.len()).then_some(value);
+    }
+  }
+  field.push(b" ").filter(|s| (4..=12).contains(&s.len()))
+}
+
 fn seconds() -> u64 {
   SystemTime::now()
     .duration_since(UNIX_EPOCH)
@@ -117,11 +183,13 @@ pub fn start(win: &Window) {
   // in the native client, separately from the close-request watchdog.
   let _ = std::thread::Builder::new()
     .name("rustcord-update-check".into())
-    .spawn(|| loop {
-      if crate::config::get_config().update_notify.unwrap_or(true) {
-        launch(true);
+    .spawn(|| {
+      loop {
+        if crate::config::with_config(|c| c.update_notify.unwrap_or(true)) {
+          launch(true);
+        }
+        std::thread::sleep(Duration::from_secs(6 * 60 * 60));
       }
-      std::thread::sleep(Duration::from_secs(6 * 60 * 60));
     });
   let handle = win.app_handle().clone();
   std::thread::spawn(move || {
@@ -166,6 +234,28 @@ pub fn rustcord_exit_for_update(win: Window) {
 #[cfg(test)]
 mod tests {
   use super::*;
+  #[test]
+  fn build_across_every_chunk_boundary_and_bounded_tail() {
+    for field in [r#""BUILD_NUMBER" : "701234""#, "\"BUILD_NUMBER\":\n701234,"] {
+      for i in 0..=field.len() {
+        let mut reader = BuildNumber::default();
+        let value = reader
+          .push(&field.as_bytes()[..i])
+          .or_else(|| reader.push(&field.as_bytes()[i..]));
+        assert_eq!(value.as_deref(), Some("701234"));
+      }
+    }
+    let mut reader = BuildNumber::default();
+    let chunk = [b'x'; 8192];
+    for _ in 0..512 {
+      assert!(reader.push(&chunk).is_none());
+    }
+    assert_eq!(reader.digits.capacity(), 0);
+    assert!(reader.push(br#""BUILD_NUMBER": "#).is_none());
+    assert!(reader.push(&[b'9'; 65536]).is_none());
+    assert_eq!(reader.digits.len(), 13);
+    assert_eq!(reader.push(b",").unwrap().len(), 13);
+  }
   #[test]
   fn update_acknowledgement_is_scoped() {
     assert!(acknowledgement(br#"{"opened":true,"app":"dorion"}"#));

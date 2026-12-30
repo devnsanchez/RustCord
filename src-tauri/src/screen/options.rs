@@ -178,7 +178,9 @@ fn template(layout: &Layout) -> Vec<u32> {
   }
   data.push(0);
   data
-    .chunks_exact(2)
+    .as_chunks::<2>()
+    .0
+    .iter()
     .map(|p| u32::from(p[0]) | (u32::from(p[1]) << 16))
     .collect()
 }

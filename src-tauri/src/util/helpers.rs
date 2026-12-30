@@ -1,40 +1,74 @@
 use super::paths::*;
-use base64::{Engine as _, engine::general_purpose};
-use std::{path::*, process::Command};
+use base64::{engine::general_purpose, write::EncoderWriter};
+use std::{io::Write, path::*, process::Command};
 
 use crate::log;
 use crate::util::http::async_client;
 
+fn image_encoder(
+  mime: &str,
+  length: Option<u64>,
+) -> Option<EncoderWriter<'static, general_purpose::GeneralPurpose, Vec<u8>>> {
+  if !mime.starts_with("image") {
+    return None;
+  }
+  // Content-Length is only a sizing hint. Don't eagerly reserve arbitrarily
+  // large buffers based on an untrusted header or limit valid image sizes.
+  let hint = length.unwrap_or_default().min(8 * 1024 * 1024) as usize;
+  let mut output = Vec::with_capacity(13 + mime.len() + base64::encoded_len(hint, true)?);
+  write!(output, "data:{mime};base64,").ok()?;
+  Some(EncoderWriter::new(output, &general_purpose::STANDARD))
+}
+
 #[tauri::command]
 pub async fn fetch_image(url: String) -> Option<String> {
   let client = async_client();
-  let response = client
+  let mut response = client
     .get(url)
     .header("User-Agent", "Dorion")
     .send()
     .await
     .ok()?;
 
-  // extract the content type
-  let content_type = response
-    .headers()
-    .get("content-type")
-    .and_then(|value| value.to_str().ok())
-    .map(|s| s.to_owned())
-    .unwrap_or_else(|| {
-      eprintln!("Error: Unable to get content type");
-      String::new()
-    });
-
-  if !content_type.starts_with("image") {
-    return None;
+  let mime = response.headers().get("content-type")?.to_str().ok()?;
+  let mut encoder = image_encoder(mime, response.content_length())?;
+  // Stream straight into the final data URI instead of retaining the entire
+  // download alongside an encoded string and a second formatted copy.
+  while let Some(chunk) = response.chunk().await.ok()? {
+    encoder.write_all(&chunk).ok()?;
   }
+  String::from_utf8(encoder.finish().ok()?).ok()
+}
 
-  let bytes = response.bytes().await.ok()?;
-  let base64 = general_purpose::STANDARD.encode(bytes);
-  let image = format!("data:{content_type};base64,{base64}");
+#[cfg(test)]
+mod image_tests {
+  use super::*;
+  use base64::Engine;
 
-  Some(image)
+  #[test]
+  fn chunk_boundaries_preserve_image_data_and_padding() {
+    assert!(image_encoder("text/html", Some(u64::MAX)).is_none());
+    for size in [0, 1, 2, 3, 511, 4097, 6 * 1024 * 1024] {
+      let raw: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+      let encoded = general_purpose::STANDARD.encode(&raw);
+      let uri = format!("data:image/png;base64,{encoded}");
+      for (chunk, length) in [(4093, Some(size as u64)), (16384, None)] {
+        let mut writer = image_encoder("image/png", length).unwrap();
+        for input in raw.chunks(chunk) {
+          writer.write_all(input).unwrap();
+        }
+        let bytes = writer.finish().unwrap();
+        assert_eq!(bytes, uri.as_bytes());
+        if size == 6 * 1024 * 1024 && length.is_some() {
+          println!(
+            "image payload bytes, encoded plus formatted vs output plus chunk: {} -> {}",
+            encoded.len() + uri.len(),
+            bytes.capacity() + chunk
+          );
+        }
+      }
+    }
+  }
 }
 
 #[tauri::command]

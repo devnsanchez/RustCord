@@ -51,7 +51,7 @@ impl Filtered {
 
   pub(super) fn read(&self, out: &mut [u8]) -> Result<usize> {
     let mut copied = 0;
-    for dst in out.chunks_exact_mut(BLOCK) {
+    for dst in out.as_chunks_mut::<BLOCK>().0 {
       match self.packets.try_recv() {
         Ok(packet) => dst.copy_from_slice(&packet),
         Err(TryRecvError::Empty) => break,
@@ -131,7 +131,7 @@ fn mix<'a>(inputs: impl Iterator<Item = &'a mut VecDeque<u8>>) -> Packet {
     }
   }
   let mut output = [0; BLOCK];
-  for (sum, dst) in sums.into_iter().zip(output.chunks_exact_mut(2)) {
+  for (sum, dst) in sums.into_iter().zip(output.as_chunks_mut::<2>().0) {
     dst.copy_from_slice(&(sum.clamp(i16::MIN as i32, i16::MAX as i32) as i16).to_le_bytes());
   }
   output

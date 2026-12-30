@@ -27,7 +27,7 @@ const native = buildSync({
   entryPoints:[injection('shared/native_screen.ts')], bundle:true, write:false, format:'iife', globalName:'nativeTest'
 }).outputFiles[0].text
 
-test('local sender changes resolution and rate both ways on one generated track', {
+for (const privatePackets of [false, true]) test('live resolution and rate changes, private packets = ' + privatePackets, {
   skip: !process.env.TEST_CHROMIUM && 'Set TEST_CHROMIUM to a headless Chromium binary'
 }, async () => {
   const {chromium} = require(process.env.PLAYWRIGHT_CORE || 'playwright-core')
@@ -39,7 +39,7 @@ test('local sender changes resolution and rate both ways on one generated track'
     await page.goto('https://rustcord.test/')
     await page.addScriptTag({content:native})
     await page.addScriptTag({content:commands})
-    const result = await page.evaluate(async () => {
+    const result = await page.evaluate(async privatePackets => {
       const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
       const [tx, rx] = [new RTCPeerConnection({iceServers:[]}), new RTCPeerConnection({iceServers:[]})]
       const streamPackets = [], measures = [], qualityChanges = []
@@ -57,7 +57,9 @@ test('local sender changes resolution and rate both ways on one generated track'
         rate = opts.fps ?? rate
         await sleep(1000/rate)
         packet.fill((counter++ * 13) & 255, 12, 12 + width * 100 * 4)
-        return packet.buffer
+        // Simulate both a legacy source that reuses its data, and the native
+        // host which returns a new private packet with each IPC response.
+        return privatePackets ? packet.buffer.slice(0) : packet.buffer
       }}}
       const common = {
         UserStore:{getCurrentUser:()=>({id:'local'})},
@@ -75,7 +77,7 @@ test('local sender changes resolution and rate both ways on one generated track'
       }}
       const api = window.liveTest
       const stream = await api.startCapture(null, {}, {video:true, audio:false},
-        {fps:30, resolution:480, hint:'detail'}, nativeTest.nativeScreen())
+        {fps:30, resolution:480, hint:'detail'}, nativeTest.nativeScreen(window, privatePackets))
       const track = stream.getVideoTracks()[0]
       conn = {context:'stream',userId:'local',streamUserId:'local',input:{getVideoStream:()=>stream},pc:tx}
       const sender = tx.addTrack(track, stream)
@@ -112,7 +114,7 @@ test('local sender changes resolution and rate both ways on one generated track'
       tx.close()
       rx.close()
       return report
-    })
+    }, privatePackets)
     console.log(JSON.stringify(result))
     assert.deepEqual(result.sizes,[480,720,0])
     assert.equal(result.picks,1)

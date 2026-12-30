@@ -2,7 +2,7 @@ use tauri::Manager;
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 
-use crate::config::get_config;
+use crate::config::with_config;
 use crate::log;
 
 // Minimize
@@ -69,7 +69,7 @@ pub fn close(win: tauri::WebviewWindow<crate::Runtime>) {
   app.save_window_state(StateFlags::all()).unwrap_or_default();
 
   // Ensure we minimize to tray if the config calls for it
-  if close_to_tray(win.label(), get_config().sys_tray) {
+  if close_to_tray(win.label(), with_config(|c| c.sys_tray)) {
     hide_to_tray(&win);
   } else {
     win.close().unwrap_or_default();
@@ -78,7 +78,7 @@ pub fn close(win: tauri::WebviewWindow<crate::Runtime>) {
 
 pub fn setup_autostart(app: &mut tauri::App<crate::Runtime>) {
   let autostart_manager = app.autolaunch();
-  let should_enable = get_config().open_on_startup.unwrap_or(false);
+  let should_enable = with_config(|c| c.open_on_startup.unwrap_or(false));
 
   if !should_enable {
     autostart_manager.disable().unwrap_or_default();

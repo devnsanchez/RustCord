@@ -47,11 +47,18 @@ pub fn start_idle_watcher(win: &tauri::WebviewWindow<crate::Runtime>) {
       let mut delay = CHECK_RETURN;
       if let Ok(inactive) = get_idle_time() {
         let idle = inactive >= IDLE_AFTER;
+        #[cfg(target_os = "windows")]
+        let idle_in_front = crate::window::background::system_idle(&win, idle);
         if needs_update(last, idle) {
           last = dispatch(&win, idle).then(|| (idle, Instant::now()));
         }
         if last.is_some() {
           delay = next_check(inactive);
+        }
+        #[cfg(target_os = "windows")]
+        if idle_in_front {
+          // Restore normal memory use rapidly on return, with no extra JS calls.
+          delay = Duration::from_secs(1);
         }
       }
       match reload.recv_timeout(delay) {

@@ -1,6 +1,5 @@
-use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, fs, sync::LazyLock};
+use std::{collections::HashMap, fs};
 
 use crate::{log, util::paths::get_plugin_dir};
 
@@ -15,34 +14,24 @@ pub struct PluginDetails {
 
 #[tauri::command]
 pub fn get_js_imports(js: &str) -> Vec<String> {
-  static IMPORT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"//[ ]?URL_IMPORT (.*)").unwrap());
-  let mut imports: Vec<String> = vec![];
-
-  let captures = IMPORT.captures(js);
-
-  if captures.is_none() {
-    return imports;
+  // Match the first directive with zero or one space after the slashes.
+  // Preserve CR on CRLF input, just like the original regexp's (.*).
+  const MARKER: &str = "URL_IMPORT ";
+  for (start, _) in js.match_indices(MARKER) {
+    let prefix = &js[..start];
+    if prefix.ends_with("//") || prefix.ends_with("// ") {
+      let body = &js[start + MARKER.len()..];
+      return vec![body.split('\n').next().unwrap().to_owned()];
+    }
   }
-
-  let captures = match captures {
-    Some(c) => c,
-    None => return imports,
-  };
-
-  if let Some(capture) = captures.get(1) {
-    let first_match = capture.as_str();
-
-    imports.push(first_match.to_string());
-  }
-
-  imports
+  Vec::new()
 }
 
 #[tauri::command]
 pub fn load_plugins(win: tauri::WebviewWindow<crate::Runtime>, preload_only: Option<bool>) {
   let plugins_dir = get_plugin_dir();
   let plugins_list = get_plugin_list();
-  let mut plugins: HashMap<String, String> = HashMap::new();
+  let mut plugins = HashMap::new();
   let plugin_files = fs::read_dir(plugins_dir).unwrap();
   let preload_only = preload_only.unwrap_or(false);
 
@@ -73,24 +62,25 @@ pub fn load_plugins(win: tauri::WebviewWindow<crate::Runtime>, preload_only: Opt
       continue;
     }
 
-    let plugin_js = fs::read_to_string(plugin.path()).unwrap();
-
-    plugins.insert(plugin_name, plugin_js);
+    let source = fs::File::open(plugin.path()).and_then(|file| {
+      let len = file.metadata().map_or(0, |info| info.len() as usize);
+      injection_runner::Plugin::read(&plugin_name, file, len)
+    });
+    match source {
+      Ok(source) => {
+        plugins.insert(plugin_name, source);
+      }
+      Err(err) => log!("Could not read plugin {}: {}", plugin_name, err),
+    }
   }
 
+  drop(plugins_list);
   injection_runner::load_plugins(&win, plugins);
 }
 
 #[tauri::command]
 pub fn get_plugin_import_urls(plugin_js: String) -> Vec<String> {
-  let mut script_imports: Vec<String> = vec![];
-  let url_imports = get_js_imports(&plugin_js);
-
-  for s in &url_imports {
-    script_imports.push(s.to_string());
-  }
-
-  script_imports
+  get_js_imports(&plugin_js)
 }
 
 #[tauri::command]
@@ -227,4 +217,31 @@ pub fn toggle_preload(name: String) -> bool {
   }
 
   found
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn import_scanner_keeps_exact_first_match() {
+    let old = regex::Regex::new(r"//[ ]?URL_IMPORT (.*)").unwrap();
+    for source in [
+      "",
+      "URL_IMPORT foo",
+      "// URL_IMPORT ",
+      "//URL_IMPORT one\r\n// URL_IMPORT two",
+      "//  URL_IMPORT ignored\n/// URL_IMPORT which 🦀",
+      "/*URL_IMPORT one*/ //URL_IMPORT two\n",
+      "const s = 'URL_IMPORT '; // URL_IMPORT strings",
+      "// URL_IMPORT with // URL_IMPORT another",
+    ] {
+      let expected: Vec<_> = old
+        .captures(source)
+        .map(|c| c[1].to_owned())
+        .into_iter()
+        .collect();
+      assert_eq!(get_plugin_import_urls(source.into()), expected);
+    }
+  }
 }

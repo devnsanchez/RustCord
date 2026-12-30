@@ -204,32 +204,63 @@ pub(crate) fn order_imports(css: String) -> String {
   }
   // Keep the existing order and URL normalization for the public command
   // and for the combined Windows theme load.
-  let mut new_css = css.clone();
-  let mut seen_imports: Vec<String> = vec![];
+  let mut imports: Vec<String> = Vec::new();
+  let mut removed = std::collections::HashSet::new();
+  let mut ranges = Vec::new();
+  let mut output_len = css.len();
 
   static IMPORTS: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
     Regex::new(r#"@import url\((?:"|'|)(?:|.+?)\/\/(.+?)(?:"|'|)\);"#).unwrap()
   });
 
   for groups in IMPORTS.captures_iter(css.as_str()) {
-    let full_import = groups.get(0).unwrap().as_str();
-    let url = groups.get(1).unwrap().as_str().replace(['\'', '\"'], "");
-
-    if url.is_empty() || seen_imports.contains(&url) {
-      continue;
+    let matched = groups.get(0).unwrap();
+    if !removed.contains(matched.as_str()) {
+      let url = groups[1].replace(['\'', '"'], "");
+      // Only identical spellings were removed globally. Preserve later
+      // alternate spellings of a normalized URL in their original positions.
+      if url.is_empty() || imports.contains(&url) {
+        continue;
+      }
+      output_len += "@import url(\"https://\");\n".len() + url.len();
+      imports.push(url);
+      removed.insert(matched.as_str());
     }
-
-    seen_imports.push(url.to_string());
-    new_css = new_css.replace(full_import, "");
+    output_len -= matched.len();
+    ranges.push(matched.range());
   }
 
-  // Now add all the @import statements to the top
-  for import in seen_imports {
-    let import = format!("@import url(\"https://{import}\");");
-    new_css = format!("{import}\n{new_css}");
+  if ranges.is_empty() {
+    return css;
   }
-
-  new_css
+  // Imports are usually a few lines ahead of a much larger sheet. Compact
+  // UTF-8 byte ranges in their original allocation. A growing prefix needs
+  // one memmove, never a second complete copy of the body.
+  drop(removed);
+  let mut bytes = css.into_bytes();
+  let mut begin = 0;
+  let mut written = 0;
+  for range in ranges {
+    bytes.copy_within(begin..range.start, written);
+    written += range.start - begin;
+    begin = range.end;
+  }
+  bytes.copy_within(begin.., written);
+  written += bytes.len() - begin;
+  bytes.truncate(written);
+  bytes.reserve_exact(output_len - written);
+  bytes.resize(output_len, 0);
+  let header = output_len - written;
+  bytes.copy_within(0..written, header);
+  let mut at = 0;
+  for url in imports.iter().rev() {
+    for piece in ["@import url(\"https://", url.as_str(), "\");\n"] {
+      bytes[at..at + piece.len()].copy_from_slice(piece.as_bytes());
+      at += piece.len();
+    }
+  }
+  debug_assert_eq!(at, header);
+  String::from_utf8(bytes).expect("imports cut only at regex UTF-8 boundaries")
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -346,6 +377,40 @@ mod tests {
   use super::order_imports;
 
   #[test]
+  fn large_theme_compacts_in_its_original_allocation() {
+    let rule = ".café { content: '🦀'; }\n";
+    let import = "@import url(\"https://example.test/one.css\");";
+    let mut css = String::with_capacity(rule.len() * 100_000 + 2 * import.len());
+    for _ in 0..50_000 {
+      css.push_str(rule);
+    }
+    css.push_str(import);
+    for _ in 0..50_000 {
+      css.push_str(rule);
+    }
+    css.push_str(import);
+    let address = css.as_ptr();
+    let before = css.len();
+    let result = order_imports(css);
+    assert_eq!(result.as_ptr(), address);
+    let rest = result
+      .strip_prefix(import)
+      .unwrap()
+      .strip_prefix('\n')
+      .unwrap();
+    assert_eq!(rest.len(), rule.len() * 100_000);
+    assert_eq!(rest.matches(rule).count(), 100_000);
+    println!(
+      "theme original bytes {before}, second full sheet avoided {}",
+      result.len()
+    );
+    assert_eq!(
+      order_imports(format!("{import}🦀")),
+      format!("{import}\n🦀")
+    );
+  }
+
+  #[test]
   fn plain_styles_keep_their_buffer_and_imports_keep_their_precedence() {
     let style = String::from("body{color:red}");
     let address = style.as_ptr();
@@ -355,6 +420,19 @@ mod tests {
     let first = "@import url(\"https://example.test/first.css\");";
     let second = "@import url(\"https://example.test/next.css\");";
     let css = format!("body{{}}{first}\n{second}\n{first}");
-    assert_eq!(order_imports(css), format!("{second}\n{first}\nbody{{}}\n\n"));
+    assert_eq!(
+      order_imports(css),
+      format!("{second}\n{first}\nbody{{}}\n\n")
+    );
+    let variant = "@import url('https://example.test/first.css');";
+    let css = format!("é{first}{variant}body{{}}{first}{variant}終");
+    assert_eq!(
+      order_imports(css),
+      format!("{first}\né{variant}body{{}}{variant}終")
+    );
+    assert_eq!(
+      order_imports("@import url(local);".into()),
+      "@import url(local);"
+    );
   }
 }

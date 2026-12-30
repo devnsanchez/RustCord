@@ -6,15 +6,27 @@
     if (window[key]) return;
     window[key] = true;
 
-    const fr = /*DORION_FR*/{};
-    const vc = /*VENCORD_FR*/{};
+    // Ce bloc n'est exécuté qu'à l'ouverture des panneaux Vencord.
+    // Une recherche compare uniquement les libellés de même longueur.
+    let lookup;
+    function vc(value) {
+        lookup ??= /*VENCORD_FR*/{};
+        if (!Object.hasOwn(lookup, value.length)) return;
+        const group = lookup[value.length];
+        // Format de build.mjs : taille de la traduction + 32, clé, traduction.
+        for (let start = 0; start < group.length;) {
+            const label = start + 1 + value.length;
+            const end = label + group.charCodeAt(start) - 32;
+            if (group.startsWith(value, start + 1)) return group.slice(label, end);
+            start = end;
+        }
+    }
     const nav = {
+        .../*NAV_FR*/{},
         "Vencord Settings": "Paramètres de Vencord", "Dorion Settings": "Paramètres de RustCord",
         "Paramètres de Dorion": "Paramètres de RustCord", "Dorion": "RustCord",
         "Plugins": "Extensions", "Themes": "Thèmes", "Backup & Restore": "Sauvegarde et restauration",
-        "Cloud": vc.Cloud, "Vencord Cloud": vc["Vencord Cloud"],
-        "Performance & Extras": fr.dorion_performance.title, "Profiles": "Profils",
-        "Rich Presence": "Présence enrichie", "Changelog": fr.dorion_changelog.title, "Settings": "Paramètres",
+        "Profiles": "Profils", "Rich Presence": "Présence enrichie", "Settings": "Paramètres",
         "Updater": "Mises à jour", "Vencord Updater": "Mises à jour de Vencord"
     };
     const extra = {
@@ -29,8 +41,10 @@
     // dès la publication du catalogue, sans remplacer ses autres langues ou liens.
     function french(catalog) {
         if (!catalog?.en) return;
+        const fr = /*DORION_FR*/{};
         const result = { ...catalog.en };
-        for (const [section, values] of Object.entries(fr)) {
+        for (const section of Object.keys(fr)) {
+            const values = fr[section];
             result[section] = typeof values === "string" ? values : { ...catalog.en[section], ...values };
         }
         catalog.fr = result;
@@ -52,10 +66,10 @@
     function translate(text, dict, picker) {
         const value = text.trim();
         if (!value) return text;
-        let next = Object.hasOwn(dict, value) ? dict[value] : null;
+        let next = dict === vc ? vc(value) : Object.hasOwn(dict, value) ? dict[value] : null;
         if (picker && /^\d+\s*fps$/i.test(value)) next = parseInt(value, 10) + " i/s";
         if (!next || next === value) return text;
-        return text.replace(value, () => next);
+        return value === text ? next : text.replace(value, () => next);
     }
     function translateAttribute(node, attr, dict, picker) {
         const value = node.getAttribute(attr);
@@ -93,25 +107,26 @@
         for (let p = node.parentElement; p; p = p.parentElement) if (added.has(p)) return true;
         return false;
     }
-    const panels = new WeakSet();
+    const panels = new Map();
     function watchPanel(panel, dict, picker = false) {
         if (panels.has(panel)) return;
-        panels.add(panel);
         localize(panel, dict, picker);
         const observer = new MutationObserver(changes => {
-            const parents = new Set();
+            if (!panel.isConnected || panel.closest(ignored)) return;
+            let parents;
             for (const change of changes) {
                 if (change.type === "attributes") {
-                    if (change.target.isConnected && !change.target.closest(exclude))
+                    if (panel.contains(change.target) && !change.target.closest(exclude))
                         translateAttribute(change.target, change.attributeName, dict, picker);
                 } else if (change.type === "childList") {
-                    for (const item of change.addedNodes) parents.add(item);
-                } else parents.add(change.target);
+                    for (const item of change.addedNodes) if (panel.contains(item)) (parents ??= new Set()).add(item);
+                } else if (panel.contains(change.target)) (parents ??= new Set()).add(change.target);
             }
-            for (const item of parents) if (item.isConnected && !coveredByParent(item, parents)) localize(item, dict, picker);
+            if (parents) for (const item of parents) if (!coveredByParent(item, parents)) localize(item, dict, picker);
         });
         observer.observe(panel, { childList: true, subtree: true, characterData: true,
             attributes: true, attributeFilter: translatedAttrs });
+        panels.set(panel, observer);
     }
     // Ne jamais traduire le texte d'un message, le nom d'un contact ou le contenu saisi.
     const settingsItem = "[data-settings-sidebar-item]";
@@ -133,33 +148,38 @@
     // Quand le document est masqué, aucun minuteur pour ses commandes.
     // La reprise attend la fin d'une éventuelle lecture WebRTC en cours.
     const refreshes = new Map();
+    function visibilityChanged() {
+        for (const task of refreshes.values()) task.schedule(0);
+    }
     function whileVisible(element, period, refresh, delay = period) {
+        refreshes.get(element)?.stop();
         let timer, busy = false;
+        const task = { schedule, stop };
         function schedule(wait) {
             clearTimeout(timer);
             if (!busy && document.visibilityState === "visible") timer = setTimeout(tick, wait);
         }
         function stop() {
+            if (refreshes.get(element) !== task) return;
             clearTimeout(timer);
             refreshes.delete(element);
+            if (!refreshes.size) document.removeEventListener("visibilitychange", visibilityChanged);
         }
         async function tick() {
-            if (!element.isConnected) return stop();
+            if (refreshes.get(element) !== task || !element.isConnected) return stop();
             if (document.visibilityState !== "visible") return;
             busy = true;
             try {
                 if (await refresh() === false) stop();
             } finally {
                 busy = false;
-                if (refreshes.has(element)) schedule(period);
+                if (refreshes.get(element) === task) schedule(period);
             }
         }
-        refreshes.set(element, { schedule, stop });
+        if (!refreshes.size) document.addEventListener("visibilitychange", visibilityChanged);
+        refreshes.set(element, task);
         schedule(delay);
     }
-    document.addEventListener("visibilitychange", () => {
-        for (const task of refreshes.values()) task.schedule(0);
-    });
     const common = () => window.Vencord?.Webpack?.Common;
     // Lecture à la demande uniquement. Les mesures proviennent de la connexion
     // du partage local, jamais de la caméra dans le salon ni d'un flux reçu.
@@ -170,11 +190,13 @@
             if (conn.streamUserId && conn.streamUserId === conn.userId && conn.pc?.getStats) peers.add(conn.pc);
         }, "stream");
         if (!peers.size) return "Mesure indisponible";
-        const active = [];
+        let best;
         for (const pc of peers) {
             const stats = await pc.getStats();
             let last = previous.get(pc);
             if (!last) previous.set(pc, last = new Map());
+            // Une renégociation peut remplacer les identifiants RTP en cours de partage.
+            else for (const id of last.keys()) if (!stats.has(id)) last.delete(id);
             for (const stat of stats.values()) {
                 if (stat.type !== "outbound-rtp" || (stat.kind ?? stat.mediaType) !== "video" ||
                     stat.active === false || !stat.frameWidth || !stat.frameHeight) continue;
@@ -183,13 +205,15 @@
                 last.set(stat.id, { count, time: stat.timestamp, bytes: stat.bytesSent });
                 if (!old || !(stat.timestamp > old.time)) continue;
                 if (Number.isFinite(count) ? count <= old.count : !(stat.bytesSent > old.bytes)) continue;
-                const fps = stat.framesPerSecond ?? (count - old.count) * 1000 / (stat.timestamp - old.time);
-                active.push({w: stat.frameWidth, h: stat.frameHeight, fps, reason: stat.qualityLimitationReason});
+                if (!best || stat.frameWidth * stat.frameHeight > best.w * best.h) {
+                    const fps = stat.framesPerSecond ?? (count - old.count) * 1000 / (stat.timestamp - old.time);
+                    best = {w: stat.frameWidth, h: stat.frameHeight, fps, reason: stat.qualityLimitationReason};
+                }
             }
         }
-        if (!active.length) return "En attente d’images…";
+        if (!best) return "En attente d’images…";
         // S'il y a plusieurs couches vidéo, indiquer la plus grande en émission.
-        const {w, h, fps, reason} = active.sort((a,b) => b.w*b.h - a.w*a.h)[0];
+        const {w, h, fps, reason} = best;
         let value = w + " × " + h;
         if (Number.isFinite(fps) && fps > 0) value += " · " + (fps < 1 ? "< 1" : Math.round(fps)) + " i/s";
         if (reason === "cpu") value += " · CPU limité";
@@ -503,15 +527,16 @@ button[data-menus-fr=regler] {
         paint();
         return disabled => { for (const [b] of choices) b.disabled = disabled; };
     }
-    let lastQuality;
+    let lastQuality, noticeTimer;
     function captureNotice(message) {
+        clearTimeout(noticeTimer);
         document.querySelector("[data-menus-fr=capture-status]")?.remove();
         if (!message || !document.body) return;
         const notice = create("div", message, "position:fixed;left:50%;bottom:32px;transform:translateX(-50%);z-index:10001;padding:14px 18px;border:1px solid var(--mf-line);border-radius:10px;background:var(--mf-panel);width:min(440px,90vw);box-shadow:0 6px 24px #0005");
         notice.setAttribute("role", "status");
         notice.dataset.menusFr = "capture-status";
         document.body.append(notice);
-        setTimeout(() => notice.remove(), 10000);
+        noticeTimer = setTimeout(() => notice.remove(), 10000);
     }
     function captureFailure(error, direct = false) {
         if (/permission denied by system/i.test(error?.message))
@@ -849,7 +874,10 @@ button[data-menus-fr=regler] {
             }, 30);
         }
         dialog.append(info, footer);
-        dialog.onclose = () => dialog.remove();
+        dialog.onclose = () => {
+            refreshes.get(dialog)?.stop();
+            dialog.remove();
+        };
         dialog.addEventListener("keydown", event => event.stopPropagation());
         document.body.append(dialog);
         dialog.showModal();
@@ -1001,6 +1029,7 @@ button[data-menus-fr=regler] {
         target.append(row);
         const previous = new WeakMap();
         const stop = () => {
+            refreshes.get(row)?.stop();
             meters.delete(menu);
             localButton?.remove();
             row.remove();
@@ -1040,12 +1069,17 @@ button[data-menus-fr=regler] {
         status.textContent = "Vérification sur discord.com…";
         progress.hidden = false;
         try {
-            const res = await fetch("https://discord.com/app", {
-                cache: "no-store", credentials: "omit", referrerPolicy: "no-referrer",
-                signal: AbortSignal.timeout(9000), redirect: "error"
-            });
-            if (!res.ok) throw Error();
-            const remote = (await res.text()).match(/"BUILD_NUMBER"\s*:\s*"?(\d+)/)?.[1];
+            let remote;
+            try { remote = await window.__TAURI__?.core?.invoke("rustcord_discord_build"); }
+            catch { /* Ancien client ou module autonome. */ }
+            if (!validBuild(remote)) {
+                const res = await fetch("https://discord.com/app", {
+                    cache: "no-store", credentials: "omit", referrerPolicy: "no-referrer",
+                    signal: AbortSignal.timeout(9000), redirect: "error"
+                });
+                if (!res.ok) throw Error();
+                remote = (await res.text()).match(/"BUILD_NUMBER"\s*:\s*"?(\d+)/)?.[1];
+            }
             if (!validBuild(remote)) throw Error();
             const local = build();
             status.dataset.state = validBuild(local) && +remote > +local ? "available" : "checked";
@@ -1192,18 +1226,43 @@ button[data-menus-fr=regler] {
             if (!dialog.querySelector(settingsItem)) filterNativeDialog(dialog);
         });
     }
+    function releaseDetached() {
+        for (const [panel, observer] of panels) {
+            if (panel.isConnected && !panel.closest(ignored)) continue;
+            observer.disconnect();
+            panels.delete(panel);
+        }
+        if (!panels.size) lookup = undefined;
+        for (const [menu, { row, stop, anchor }] of meters) {
+            if (!menu.isConnected || !row.isConnected) stop();
+            else if (!menu.contains(anchor)) {
+                stop();
+                showMeter(menu);
+            }
+        }
+        for (const [el, task] of refreshes) if (!el.isConnected) task.stop();
+    }
     function initialize() {
         menuStyles();
         setupVideo();
         const observer = new MutationObserver(records => {
-            for (const { row, stop } of meters.values()) if (!row.isConnected) stop();
-            if (refreshes.size) for (const [el, task] of refreshes) if (!el.isConnected) task.stop();
-            let added;
+            const tracking = panels.size || meters.size || refreshes.size;
+            let added, removed, target, skip;
             for (const change of records) {
+                if (tracking) removed ||= change.removedNodes.length > 0;
+                if (!change.addedNodes.length) continue;
+                // Ne pas matérialiser dans un Set les lignes de conversation et
+                // le contenu saisi. Le parent est testé dans l'arbre final.
+                if (change.target !== target) {
+                    target = change.target;
+                    skip = target.closest(ignored);
+                }
+                if (skip) continue;
                 for (const el of change.addedNodes) {
                     if (el.nodeType === 1 && el.isConnected) (added ??= new Set()).add(el);
                 }
             }
+            if (removed) releaseDetached();
             if (added) inspect(added);
         });
         observer.observe(document.documentElement, {subtree: true, childList: true});
