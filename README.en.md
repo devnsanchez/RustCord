@@ -4,7 +4,7 @@
 
 RustCord is an independent Windows client for Discord Web. It adds French menus and controls for screen sharing.
 
-> **New releases are on hold.** Discord’s [platform rules](https://discord.com/safety/platform-manipulation-policy-explainer) prohibit client modifications. This project is independent of Discord. Older installers may differ from the source shown here.
+> **Compatibility and distribution review.** Discord’s [platform rules](https://discord.com/safety/platform-manipulation-policy-explainer) prohibit client modifications. This project is independent of Discord. Published installers may differ from the source shown here.
 
 ![Dark theme preview of the video quality selector with 1080p and 60 frames per second selected.](docs/apercus/partage-sombre.png)
 

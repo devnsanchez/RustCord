@@ -18,7 +18,7 @@ Le partage natif nécessite Vencord et son extension WebScreenShare. Pendant le 
 
 > Diffusion à revoir. Les [règles de Discord](https://discord.com/safety/platform-manipulation-policy-explainer) interdisent les modifications du client. La version du code peut différer des installateurs publiés. Vérifiez la signature de l’éditeur avant installation. [Sécurité](SECURITY.md) · [Données personnelles](PRIVACY.md)
 
-La version 7.1.14 réduit les copies en mémoire au démarrage et pendant le partage. Elle libère les tampons inutilisés après une baisse durable de résolution. Les badges d’appel et de partage conservent le logo de RustCord. Le sélecteur WebView respecte le refus du son enregistré. Les contrôles de diffusion et la compatibilité avec les règles du service restent en attente.
+La version 7.1.14 réduit les copies en mémoire au démarrage et pendant le partage. Elle libère les tampons inutilisés après une baisse durable de résolution. Les badges d’appel et de partage conservent le logo de RustCord. Le sélecteur WebView respecte le refus du son enregistré. Les essais Windows de la version 7.1.14 couvrent l’installation et la migration. Ils ne valident ni les appels et le partage en conditions réelles ni la compatibilité avec les règles du service.
 
 [Historique des versions Windows x64](https://github.com/devnsanchez/RustCord/releases/latest) · [Bibliothèque RustApps](https://github.com/devnsanchez/RustApps/releases/latest)
 
