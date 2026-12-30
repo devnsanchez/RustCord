@@ -1,5 +1,9 @@
 # <img src="src-tauri/icons/128x128.png" width="40" height="40" alt="" align="absmiddle"> RustCord
 
+<!-- rustapps-community -->
+[English](README.en.md) · [Site officiel](https://devnsanchez.github.io/RustApps/#RustCord) · [Discussions](https://github.com/devnsanchez/RustApps/discussions) · [Signaler un bug](https://github.com/devnsanchez/RustCord/issues/new?template=bug.md) · [Contribuer](CONTRIBUTING.md)
+<!-- /rustapps-community -->
+
 RustCord ouvre **Discord Web dans une application indépendante pour Windows**. Les menus en français et les réglages de partage sont intégrés. Vous pouvez choisir une fenêtre, régler la vidéo et limiter le son partagé à l’application sélectionnée.
 
 [Réglages du partage](#réglages-vidéo-pendant-un-partage) · [Fenêtre et démarrage](#fenêtre-et-démarrage) · [Installation](#installation-et-mise-à-jour)
