@@ -1,6 +1,6 @@
 {
   "identifier": "default",
-  "description": "Default permissions",
+  "description": "Discord main window, without a native HTTP bridge",
   "local": true,
   "remote": {
     "urls": [
@@ -28,7 +28,6 @@
     "core:window:allow-set-fullscreen",
     "core:window:allow-start-dragging",
     "core:window:allow-start-resize-dragging",
-    "core:window:allow-start-resize-dragging",
     "core:webview:default",
     "core:webview:allow-set-webview-zoom",
     "shell:default",
@@ -36,17 +35,6 @@
     "autostart:default",
     "deep-link:default",
     "window-state:default",
-    {
-      "identifier": "http:default",
-      "allow": [
-        {
-          "url": "https://**/*"
-        },
-        {
-          "url": "http://**/*"
-        }
-      ]
-    },
     "dorion-commands"
   ]
 }

@@ -20,7 +20,7 @@ pub struct Args {
 
   #[cfg(target_os = "windows")]
   #[options(
-    help = "(windows only) set Dorion to fallback to it's old style of fetching external resources"
+    help = "deprecated compatibility flag, page requests always use the WebView"
   )]
   pub legacy_fetch: bool,
 

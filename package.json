@@ -1,6 +1,6 @@
 {
   "name": "rustcord",
-  "version": "7.1.14",
+  "version": "7.1.15",
   "type": "module",
   "scripts": {
     "build:js": "node src-tauri/injection/rustcord/build.mjs && vite build && esbuild --bundle --minify --target=es6 --outfile=src-tauri/injection/postinject_min.js src-tauri/injection/postinject.ts && esbuild --bundle --minify --target=es6 --outfile=src-tauri/injection/preinject_min.js src-tauri/injection/preinject.ts",

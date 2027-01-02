@@ -20,7 +20,7 @@ use injection::{
   injection_runner,
   local_html, plugin, theme,
 };
-use processors::{css_preprocess, js_preprocess};
+use processors::css_preprocess;
 use profiles::init_profiles_folders;
 #[cfg(target_os = "linux")]
 use util::paths::get_cef_data_dir;
@@ -341,12 +341,10 @@ fn main() {
     });
 
     tauri_runtime_cef::set_popup_policy(|req| req.url.starts_with("about:devtools"));
-    tauri_runtime_cef::set_bypass_csp_policy(|req| req.webview_label == "main");
   }
 
   let app = builder
     .plugin(tauri_plugin_deep_link::init())
-    .plugin(tauri_plugin_http::init())
     .plugin(tauri_plugin_shell::init())
     // The installer transfers the existing Windows startup preference.
     .plugin(
@@ -383,7 +381,6 @@ fn main() {
       functionality::window::close,
       css_preprocess::clear_css_cache,
       css_preprocess::localize_imports,
-      js_preprocess::localize_all_js,
       local_html::get_index,
       local_html::get_extra_css,
       notifications::notification_count,
@@ -433,12 +430,10 @@ fn main() {
       theme::get_themes,
       theme::get_theme_names,
       theme::get_enabled_themes,
-      theme::theme_from_link,
       helpers::get_platform,
       helpers::open_themes,
       helpers::open_plugins,
       helpers::open_extensions,
-      helpers::fetch_image,
       #[cfg(feature = "blur")]
       window::blur::available_blurs,
       #[cfg(feature = "blur")]

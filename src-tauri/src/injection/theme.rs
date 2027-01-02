@@ -1,10 +1,6 @@
 use std::{fs, io::Read};
 
-use crate::{
-  config::with_config,
-  util::http::blocking_client,
-  util::paths::{get_theme_dir, is_plain_name},
-};
+use crate::{config::with_config, util::paths::get_theme_dir};
 
 #[tauri::command]
 pub fn get_themes(localize: Option<bool>) -> Result<String, String> {
@@ -78,40 +74,4 @@ pub fn get_theme_names() -> Result<Vec<String>, String> {
 #[tauri::command]
 pub fn get_enabled_themes() -> Result<Vec<String>, String> {
   Ok(with_config(|c| c.themes.clone().unwrap_or_default()))
-}
-
-#[tauri::command]
-pub fn theme_from_link(link: String, filename: Option<String>) -> String {
-  let theme_name = filename
-    .unwrap_or(link.split('/').next_back().unwrap_or("unnamed").to_string())
-    .split('.')
-    .next()
-    .unwrap_or("unnamed")
-    .to_string();
-
-  let mut filename = theme_name.clone();
-
-  if theme_name.is_empty() || !is_plain_name(&theme_name) {
-    return String::new();
-  }
-
-  if !filename.ends_with(".css") {
-    filename.push_str(".css");
-  }
-
-  let resp = blocking_client().get(&link).send();
-
-  if resp.is_err() {
-    return String::new();
-  }
-
-  let theme = resp.unwrap().text().unwrap_or_default();
-
-  let path = get_theme_dir().join(&filename);
-
-  if fs::write(path, theme).is_err() {
-    return String::new();
-  }
-
-  filename
 }

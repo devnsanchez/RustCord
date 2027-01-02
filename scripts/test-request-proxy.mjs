@@ -2,6 +2,7 @@
 import { strict as assert } from 'node:assert'
 import { registerHooks } from 'node:module'
 import { test } from 'node:test'
+import { readFileSync } from 'node:fs'
 
 // Node 24 requires the suffix omitted by the injection bundler.
 const hooks = registerHooks({
@@ -11,6 +12,7 @@ const hooks = registerHooks({
   },
 })
 const { proxyFetch, proxyXHR, proxyOpen, proxyAddEventListener } = await import('../src-tauri/injection/shared/recreate.ts')
+const { fetchImage } = await import('../src-tauri/injection/shared/util.ts')
 hooks.deregister()
 
 async function setup(extension) {
@@ -44,19 +46,19 @@ test('native fetch wraps each URL once and forwards the original request', async
   assert.equal(bridge.length, 0)
 })
 
-test('external routing respects the extension and repeated telemetry blocks stay effective', async () => {
+test('external traffic stays in the WebView with or without the extension', async () => {
   for (const extension of [false, true]) {
     const { native, bridge } = await setup(extension)
     for (let i = 0; i < 2; i++) {
-      await window.fetch('/api/v10/science')
+      assert.equal((await window.fetch('/api/v10/science')).status, 204)
       await window.fetch('https://discord.com/api/v9/track')
     }
     assert.deepEqual(native, [])
     assert.deepEqual(bridge, [])
     const external = 'https://example.invalid/asset'
     await window.fetch(external)
-    assert.deepEqual(native, extension ? [[external, undefined]] : [])
-    assert.deepEqual(bridge, extension ? [] : [[external, { responseType: 3 }]])
+    assert.deepEqual(native, [[external, undefined]])
+    assert.deepEqual(bridge, [])
   }
 })
 
@@ -88,16 +90,55 @@ test('Request objects keep their native body and signal and follow the same tele
 })
 
 test('reusing frozen options never replaces a caller’s body or headers', async () => {
-  const { bridge } = await setup(false)
+  const { native, bridge } = await setup(false)
   const headers = new Headers({ 'Content-Type': 'text/plain' })
   const options = Object.freeze({ method: 'POST', headers, body: 'test' })
-  window.__TAURI__.http.Body = { text: text => ({ text }) }
   for (let i = 0; i < 2; i++) await window.fetch('https://example.invalid/', options)
-  assert.equal(options.headers, headers)
-  for (const [, init] of bridge) {
-    assert.deepEqual(init.body, { text: 'test' })
-    assert.deepEqual(init.headers, { 'content-type': 'text/plain' })
+  assert.equal(bridge.length, 0)
+  assert.equal(native.length, 2)
+  for (const [, init] of native) assert.equal(init, options)
+})
+
+test('shipped extension and native permissions preserve the browser security boundary', () => {
+  const source = file => readFileSync(new URL('../src-tauri/' + file, import.meta.url), 'utf8')
+  const cap = JSON.parse(source('capabilities/default.json'))
+  assert.deepEqual(cap.windows, ['main'])
+  assert.deepEqual(cap.remote.urls, ['https://discord.com/*', 'https://ptb.discord.com/*', 'https://canary.discord.com/*'])
+  assert.ok(cap.permissions.every(p => !(p.identifier || p).startsWith('http:')))
+  const manifest = JSON.parse(source('extension/manifest.json'))
+  assert.deepEqual(manifest.permissions, ['privacy'])
+  assert.equal(manifest.host_permissions, undefined)
+  assert.equal(manifest.declarative_net_request, undefined)
+  assert.deepEqual(JSON.parse(source('extension/dnr-rules.json')), [])
+  assert.doesNotMatch(source('src/main.rs'), /tauri_plugin_http|set_bypass_csp_policy|fetch_image|localize_all_js|theme_from_link/)
+  assert.doesNotMatch(source('permissions/dorion.toml'), /fetch_image|localize_all_js|theme_from_link/)
+})
+
+test('image helper refuses unsupported content, redirects and oversized streams', async () => {
+  let calls = 0
+  globalThis.window = {
+    location: {href: 'https://discord.com/'},
+    async fetch(address, options) {
+      calls++
+      assert.equal(options.credentials, 'omit')
+      assert.equal(options.redirect, 'error')
+      if (address.pathname === '/redirect') throw new TypeError('redirect blocked')
+      const headers = { 'Content-Type': address.pathname === '/svg' ? 'image/svg+xml' : 'image/png' }
+      return new Response(new Uint8Array(address.pathname === '/large' ? 8 * 1024 * 1024 + 1 : 3), { headers })
+    }
   }
+  for (const url of ['http://example.invalid/', 'data:,text', '/svg', '/redirect', '/large']) {
+    assert.equal(await fetchImage(url), null)
+  }
+  assert.equal(calls, 3)
+  globalThis.FileReader = class {
+    readAsDataURL(blob) {
+      this.result = 'data:' + blob.type + ';size=' + blob.size
+      this.onloadend()
+    }
+  }
+  assert.equal(await fetchImage('/good'), 'data:image/png;size=3')
+  delete globalThis.FileReader
 })
 
 test('repeated listener mounting and removal leave no beforeunload callbacks', () => {

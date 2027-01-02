@@ -1,5 +1,6 @@
 use include_flate::flate;
 use phf::phf_map;
+use sha2::{Digest, Sha256};
 use std::{
   io::Read,
   sync::{Arc, OnceLock},
@@ -13,8 +14,7 @@ use crate::{
   util::http::{async_client, blocking_client},
 };
 
-// Shelter is only needed when the download fails. Keep the compressed image
-// in the executable and release the decoded source with the bootstrap.
+// Use only the bundled, build-verified Shelter. Keep it compressed between launches.
 flate!(static FALLBACK: IFlate from "./injection/shelter.js" with deflate);
 
 pub(super) fn shelter_fallback() -> String {
@@ -26,29 +26,111 @@ pub(super) fn shelter_fallback() -> String {
   source
 }
 
-pub struct ClientMod {
-  script: &'static str,
-  styles: &'static str,
+#[derive(Clone, Copy)]
+struct Asset {
+  url: &'static str,
+  size: usize,
+  sha256: &'static str,
 }
 
-pub static CLIENT_MODS: phf::Map<&'static str, ClientMod> = phf_map! {
-  "Shelter" => ClientMod {
-    script: "https://raw.githubusercontent.com/uwu/shelter-builds/main/shelter.js",
-    styles: "",
-  },
+impl Asset {
+  fn verify(&self, bytes: Vec<u8>) -> Option<String> {
+    if bytes.len() != self.size || format!("{:x}", Sha256::digest(&bytes)) != self.sha256 {
+      return None;
+    }
+    String::from_utf8(bytes).ok()
+  }
+
+  fn download(&self, client: &reqwest::blocking::Client) -> Option<String> {
+    let response = client
+      .get(self.url)
+      .timeout(Duration::from_secs(30))
+      .send()
+      .ok()?;
+    if response.status() != reqwest::StatusCode::OK {
+      return None;
+    }
+    let mut bytes = Vec::with_capacity(self.size);
+    response
+      .take(self.size as u64 + 1)
+      .read_to_end(&mut bytes)
+      .ok()?;
+    self.verify(bytes)
+  }
+
+  async fn stylesheet(&self, client: reqwest::Client) -> Option<String> {
+    let mut response = client
+      .get(self.url)
+      .timeout(Duration::from_secs(30))
+      .send()
+      .await
+      .ok()?;
+    if response.status() != reqwest::StatusCode::OK {
+      return None;
+    }
+    let mut bytes = Vec::with_capacity(self.size);
+    while let Some(chunk) = response.chunk().await.ok()? {
+      if chunk.len() > self.size - bytes.len() {
+        return None;
+      }
+      bytes.extend_from_slice(&chunk);
+    }
+    self.verify(bytes)
+  }
+}
+
+struct ClientMod {
+  script: Asset,
+  styles: Asset,
+}
+
+// Match both files against the publisher's release digests when refreshing a pin.
+// Vencord build 39263b0 is archived at a fixed commit by the upstream project.
+static CLIENT_MODS: phf::Map<&'static str, ClientMod> = phf_map! {
   "Vencord" => ClientMod {
-    script: "https://github.com/Vendicated/Vencord/releases/download/devbuild/browser.js",
-    styles: "https://github.com/Vendicated/Vencord/releases/download/devbuild/browser.css",
+    script: Asset {
+      url: "https://raw.githubusercontent.com/Vencord/builds/4ed2541e642f6490f66606fc700c45eee1cf0ba6/browser.js",
+      size: 760022,
+      sha256: "5cc45964e3821bcedadb59ca41bbeec04a6a12c761a9e05b62a1b9ee62d1a63d",
+    },
+    styles: Asset {
+      url: "https://raw.githubusercontent.com/Vencord/builds/4ed2541e642f6490f66606fc700c45eee1cf0ba6/browser.css",
+      size: 42720,
+      sha256: "6c9576ba7bae4ca767357bd29cff0d2a61f7763526e1b44122fe5e9defd30e9b",
+    },
   },
   "Equicord" => ClientMod {
-    script: "https://github.com/Equicord/Equicord/releases/download/latest/browser.js",
-    styles: "https://github.com/Equicord/Equicord/releases/download/latest/browser.css",
+    script: Asset {
+      url: "https://github.com/Equicord/Equicord/releases/download/2026-12-15/browser.js",
+      size: 2650674,
+      sha256: "235a68050a5861a841dfd28bfdc614a7327eb84be61dff3721c3d350c2911bb9",
+    },
+    styles: Asset {
+      url: "https://github.com/Equicord/Equicord/releases/download/2026-12-15/browser.css",
+      size: 214724,
+      sha256: "7c3e970415e67572618ea8421936224d931fd04c2befc34042373de68ad04633",
+    },
   },
 };
 
 #[tauri::command]
 pub fn available_mods() -> Vec<String> {
-  CLIENT_MODS.keys().map(|s| s.to_string()).collect()
+  std::iter::once("Shelter")
+    .chain(CLIENT_MODS.keys().copied())
+    .map(str::to_owned)
+    .collect()
+}
+
+fn selected(names: &[String]) -> Vec<&'static ClientMod> {
+  let mut result = Vec::new();
+  for (index, name) in names.iter().enumerate() {
+    if let Some(module) = CLIENT_MODS.get(name.as_str()) {
+      if !names[..index].contains(name) {
+        result.push(module);
+      }
+    }
+  }
+  result
 }
 
 pub fn load_mods_js() -> Vec<String> {
@@ -65,78 +147,21 @@ pub fn load_mods_js() -> Vec<String> {
     set_config(config);
   }
 
-  let mut exec = Vec::with_capacity(enabled_mods.len());
-  let mut tasks = Vec::with_capacity(enabled_mods.len());
-  // Initialize on a blocking worker, share one pool and drop it after startup.
   let pool = Arc::new(OnceLock::new());
-
-  for mod_name in enabled_mods {
-    let script_url = CLIENT_MODS
-      .get(mod_name.as_str())
-      .unwrap_or(
-        // Prevent panics
-        &ClientMod {
-          script: "",
-          styles: "",
-        },
-      )
-      .script;
-
+  let mut tasks = Vec::new();
+  for module in selected(&enabled_mods) {
     let pool = Arc::clone(&pool);
     tasks.push(std::thread::spawn(move || {
-      let response = match pool.get_or_init(blocking_client).get(script_url).send() {
-        Ok(r) => r,
-        Err(e) => {
-          log!("Failed to load client mod JS for {}: {:?}", mod_name, e);
-
-          if mod_name == "Shelter" {
-            log!("Shelter detected: loading fallback!");
-            return shelter_fallback();
-          }
-
-          return String::new();
-        }
-      };
-
-      let status = response.status();
-
-      if status != 200 {
-        log!(
-          "Failed to load client mod JS for {}: Status {:?}",
-          mod_name,
-          status
-        );
-
-        if mod_name == "Shelter" {
-          log!("Shelter detected: loading fallback!");
-          return shelter_fallback();
-        }
-
-        return String::new();
-      }
-
-      response.text().expect("Failed to parse client mod JS!")
+      module.script.download(pool.get_or_init(blocking_client))
     }));
   }
-
+  let mut exec = vec![shelter_fallback()];
   for task in tasks {
-    let result = match task.join() {
-      Ok(r) => r,
-      Err(e) => {
-        log!("Error joining thread: {:?}", e);
-        continue;
-      }
-    };
-
-    log!("Joining (load_mods_js)...");
-
-    if result.is_empty() {
-      continue;
+    match task.join() {
+      Ok(Some(script)) => exec.push(script),
+      _ => log!("Optional client script unavailable or not verified"),
     }
-
-    exec.push(result);
   }
-
   exec
 }
 
@@ -149,51 +174,15 @@ pub async fn load_mods_css() -> String {
 fn start_styles(enabled_mods: Vec<String>) -> Vec<JoinHandle<String>> {
   let mut client = None;
   let mut tasks = Vec::new();
-
-  for mod_name in enabled_mods {
-    let Some(client_mod) = CLIENT_MODS.get(mod_name.as_str()) else {
-      continue;
-    };
-    let styles_url = client_mod.styles;
-    if styles_url.is_empty() {
-      continue;
-    }
-
-    // Keep network waits off the UI thread. Share the connection pool and
-    // retain the previous blocking client's 30-second request timeout.
+  for module in selected(&enabled_mods) {
     let client = client.get_or_insert_with(async_client).clone();
     tasks.push(async_runtime::spawn(async move {
-      let response = match client
-        .get(styles_url)
-        .timeout(Duration::from_secs(30))
-        .send()
-        .await
-      {
-        Ok(r) => r,
-        Err(e) => {
-          log!("Failed to load client mod CSS for {}: {:?}", mod_name, e);
-          return String::new();
-        }
-      };
-
-      let status = response.status();
-
-      if status != 200 {
-        log!(
-          "Failed to load client mod CSS for {}: Status {:?}",
-          mod_name,
-          status
-        );
-        return String::new();
-      }
-
-      response.text().await.unwrap_or_else(|e| {
-        log!("Failed to read client mod CSS for {}: {:?}", mod_name, e);
+      module.styles.stylesheet(client).await.unwrap_or_else(|| {
+        log!("Optional client stylesheet unavailable or not verified");
         String::new()
       })
     }));
   }
-
   tasks
 }
 
@@ -301,6 +290,34 @@ pub async fn rustcord_startup_styles() -> Result<tauri::ipc::Response, &'static 
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn only_the_pinned_utf8_bytes_are_accepted() {
+    let fixture = Asset {
+      url: "https://example.invalid/fixture",
+      size: 3,
+      sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    };
+    assert_eq!(fixture.verify(b"abc".to_vec()).as_deref(), Some("abc"));
+    for input in ["", "ab", "abd", "abcd"] {
+      assert!(fixture.verify(input.as_bytes().to_vec()).is_none());
+    }
+    let names = ["Shelter", "Vencord", "Vencord", "other", "Equicord"].map(str::to_owned);
+    let mods = selected(&names);
+    assert_eq!(mods.len(), 2);
+    assert!(mods[0].script.url.contains("/Vencord/"));
+    assert!(mods[1].styles.url.contains("/Equicord/"));
+    assert_eq!(available_mods().len(), 3);
+    for module in mods {
+      for asset in [module.script, module.styles] {
+        assert!(asset.url.starts_with("https://"));
+        assert!(!asset.url.contains("/devbuild/") && !asset.url.contains("/latest/"));
+        assert_eq!(asset.sha256.len(), 64);
+        assert!(asset.sha256.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert!((1..=4_000_000).contains(&asset.size));
+      }
+    }
+  }
 
   #[test]
   fn assembly_reuses_a_dominant_allocation_without_reordering() {

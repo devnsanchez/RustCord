@@ -49,7 +49,7 @@
     }
   },
   "productName": "RustCord",
-  "version": "7.1.14",
+  "version": "7.1.15",
   "identifier": "com.spikehd.dorion",
   "plugins": {
     "deep-link": {

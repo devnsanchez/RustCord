@@ -1,59 +1,13 @@
-import { isJson } from './util'
-
-// Stateless expressions shared across requests. Avoid allocating match arrays
-// and scanning full message URLs to classify the Discord host.
-const discordHost = /https?:\/\/(?:[a-z]+\.)?(?:discord\.com|discordapp\.com)/
+// Keep every page request subject to the WebView's origin, CSP and CORS checks.
 const scienceEndpoint = /\/api\/v.*\/(science|track)/
 
-export async function proxyFetch() {
-  window.nativeFetch = window.fetch
-
-  const extensionInjected = await window.__TAURI__.core.invoke('extension_injected')
-
-  console.log('[Proxy Fetch] Extension injected: ', extensionInjected)
-
+export function proxyFetch() {
+  const native = window.fetch
+  window.nativeFetch = native
   window.fetch = async (url, options) => {
-    // Request.toString() only gives "[object Request]". Keep the original
-    // stream, headers, signal and credentials in the WebView's fetch path.
-    const request = typeof Request !== 'undefined' && url instanceof Request
-    const address = request ? url.url : url.toString()
-
-    // If it matches, just let it go through native OR its a relative URL
-    if (request || extensionInjected || address.startsWith('/') || address.startsWith('ipc://') || discordHost.test(address)) {
-      // Block science though!
-      if (scienceEndpoint.test(address)) {
-        return
-      }
-
-      return window.nativeFetch(url, options)
-    }
-
-    const { http } = window.__TAURI__
-    // Only the bridge needs the converted values. Callers may freeze or reuse options.
-    const init = { responseType: 3, ...options }
-    if (options?.body) {
-      const bodyContent = isJson(String(options.body)) ? http.Body.json(options.body) : typeof options.body === 'string' ? http.Body.text(options.body) : http.Body.bytes(options.body)
-      init.body = bodyContent
-    }
-
-    if (options?.headers) {
-      // Check if header object, if so convert back to Record<String, any>
-      if (options.headers instanceof Headers) {
-        const headers = {}
-
-        // @ts-expect-error Headers is iterable
-        for (const [key, value] of options.headers.entries()) {
-          // @ts-expect-error Headers is iterable
-          headers[key] = value
-        }
-
-        init.headers = headers
-      }
-    }
-
-    const response = await http.fetch(url, init).catch((e: Error) => console.error('[Proxy Fetch] Failed to fetch: ', e))
-
-    return response
+    const address = typeof Request !== 'undefined' && url instanceof Request ? url.url : url.toString()
+    if (scienceEndpoint.test(address)) return new Response(null, { status: 204 })
+    return native.call(window, url, options)
   }
 }
 

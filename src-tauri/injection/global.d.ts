@@ -22,7 +22,6 @@ declare global {
       app: {
         getVersion: () => Promise<string>,
       }
-      http: any
       webviewWindow: any
       [key: string]: unknown
     }
