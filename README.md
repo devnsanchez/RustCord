@@ -18,6 +18,10 @@ Le partage natif nécessite Vencord et son extension WebScreenShare. Pendant le 
 
 > Diffusion à revoir. Les [règles de Discord](https://discord.com/safety/platform-manipulation-policy-explainer) interdisent les modifications du client. La version du code peut différer des installateurs publiés. Vérifiez la signature de l’éditeur avant installation. [Sécurité](SECURITY.md) · [Données personnelles](PRIVACY.md)
 
+Le sélecteur de partage propose **Applications** et **Écrans**. Choisissez une source, puis **Vidéo fluide** (720p à 60 images par seconde) pour un jeu ou **Texte net** (1080p à 30 images par seconde) pour un document. Les résolutions et les fréquences restent réglables séparément. Vérifiez le son avant de choisir **Go Live**.
+
+Sur les cartes compatibles, RustCord réduit l’image sur le GPU avant son transfert vers le processeur. Pour une source 4K partagée en 1080p, chaque image BGRA transférée passe de 33,2 à 8,3 Mo. En cas d’incompatibilité, WebView2 redimensionne l’image. **Qualité du stream** permet de changer les réglages pendant la diffusion. **Ctrl + Maj + F8** affiche la vidéo envoyée et indique si le débit ou le processeur limite l’envoi.
+
 La version 7.1.15 conserve les règles de sécurité du site dans WebView2 et retire le relais HTTP natif. Shelter est intégré à la compilation. RustCord vérifie la taille et l’empreinte des scripts et styles de Vencord et d’Equicord avant leur utilisation. Un fichier absent ou différent est ignoré. Une nouvelle version de RustCord est nécessaire pour changer ces références.
 
 Les thèmes locaux restent disponibles. Les modules qui nécessitent les anciennes commandes réseau ou des ressources bloquées par Discord peuvent cesser de fonctionner. Installer uniquement des extensions et des modules locaux de confiance.
@@ -37,7 +41,7 @@ Les profils, les comptes et les préférences restent dans leurs emplacements pr
 
 ## Fenêtre et démarrage
 
-Les fenêtres, le sélecteur de partage et les menus intégrés utilisent la palette commune de RustApps en mode sombre ou clair. Les thèmes personnalisés de Discord gardent leurs propres couleurs.
+Le sélecteur de partage reprend les onglets, les couleurs et les contrôles de Discord en mode sombre ou clair. Des pictogrammes locaux remplacent les miniatures avant le consentement au partage. Les thèmes personnalisés de Discord gardent leurs propres couleurs.
 
 Dans **Paramètres de RustCord → Fenêtre**, l’option **Fermer dans la zone de notification** laisse le client actif. Depuis l’icône près de l’horloge, choisissez **Ouvrir RustCord** ou **Quitter RustCord**. Si l’icône est indisponible, la fenêtre reste accessible dans la barre des tâches. Les fenêtres détachées se ferment normalement.
 
@@ -51,7 +55,7 @@ Le logo violet reste visible près de l’horloge. Le badge précise l’activit
 
 ## Réglages vidéo pendant un partage
 
-Avec Vencord et son extension WebScreenShare activés, choisissez une source dans le sélecteur de RustCord. Pendant le partage natif, ouvrez **Régler la vidéo** ou utilisez **Ctrl + Maj + F8** pour modifier la résolution ou la fréquence sans relancer le partage. Le son reste sur la même piste. La cible de capture peut différer de la qualité reçue, selon le débit disponible et les limites de Discord.
+Avec Vencord et son extension WebScreenShare activés, choisissez une source dans le sélecteur de RustCord. Pendant le partage natif, ouvrez **Qualité du stream → Régler la vidéo** ou utilisez **Ctrl + Maj + F8** pour modifier la résolution ou la fréquence sans relancer le partage. Le son reste sur la même piste. La cible de capture peut différer de la qualité reçue, selon le débit disponible et les limites de Discord.
 
 Après la sélection de l’écran ou de la fenêtre, RustCord demande à Windows de retirer la bordure jaune. Si Windows demande une autorisation, acceptez-la pour masquer la bordure. Si Windows la refuse ou si une autre application impose la bordure sur la même source, celle-ci reste visible. Vous pouvez arrêter le partage depuis RustCord ou son icône près de l’horloge.
 

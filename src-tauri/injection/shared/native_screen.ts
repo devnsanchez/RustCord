@@ -242,8 +242,8 @@ export function nativeScreen(browser: Window = window, privatePackets = false) {
       indicator.setAttribute('aria-label', 'Partage d’écran')
       indicator.style.cssText = 'position:fixed;right:16px;bottom:min(88px,25vh);z-index:10000;' +
         'display:flex;align-items:center;gap:12px;padding:5px 5px 5px 12px;max-width:calc(100vw - 32px);' +
-        'border-radius:10px;border:1px solid var(--dorion-line,#303740);pointer-events:auto;' +
-        'background:var(--dorion-panel,#191d23)!important;color:var(--dorion-ink,#f2f5f8);' +
+        'border-radius:8px;border:1px solid var(--background-modifier-accent,#ffffff14);pointer-events:auto;' +
+        'background:var(--background-floating,#111214)!important;color:var(--header-primary,#f2f3f5);' +
         'box-shadow:0 3px 12px #0003;font:600 13px/18px var(--font-primary,"Segoe UI",sans-serif)'
       const status = doc.createElement('button')
       status.type = 'button'
@@ -260,8 +260,8 @@ export function nativeScreen(browser: Window = window, privatePackets = false) {
       stopButton.type = 'button'
       stopButton.textContent = 'Arrêter'
       stopButton.setAttribute('aria-label', 'Arrêter le partage d’écran')
-      stopButton.style.cssText = 'border:0;border-radius:6px;padding:5px 10px;cursor:pointer;font:inherit;' +
-        'background:var(--dorion-accent,#92c8f6)!important;color:var(--dorion-on,#101b25)'
+      stopButton.style.cssText = 'border:0;border-radius:4px;padding:5px 10px;cursor:pointer;font:inherit;' +
+        'background:var(--button-danger-background,#da373c)!important;color:white'
       stopButton.onclick = endShare
       indicator.append(status, stopButton)
       doc.body.append(indicator)
@@ -312,14 +312,18 @@ export function nativeScreen(browser: Window = window, privatePackets = false) {
 
     let lastTimestamp = -1, firstImage = -1
     let transferable = privatePackets
-    let saved: {data:ArrayBuffer, offset:number, width:number, height:number} | undefined
+    let saved: {data:ArrayBuffer, offset:number, width:number, height:number, originalWidth:number, originalHeight:number} | undefined
+    const automaticHint = !['motion','detail','text'].includes(hint)
+    function setHint(fps: number) {
+      try { track.contentHint = automaticHint ? (fps >= 60 ? 'motion' : 'detail') : hint } catch { /* optional */ }
+    }
     async function readFrame(): Promise<boolean> {
       // Rust paces requests, writes exactly one image and does not touch the
       // buffer again until the previous frame has been handed to the writer.
       stage = 'transport'
       const change = pendingChange
       const result = await core.invoke('rustcord_screen_frame', {
-        id, raw, ...(change ? {fps:change.fps, refresh:true} : {})
+        id, raw, ...(change ? {fps:change.fps, resolution:change.resolution, refresh:true} : {})
       })
       if (closed || track.readyState === 'ended') throw failure()
       // A document replacement must not leave a desktop share running without its control.
@@ -339,6 +343,7 @@ export function nativeScreen(browser: Window = window, privatePackets = false) {
         buffer = undefined
       }
       let data = buffer, offset = 0, width: number, height: number, audioBytes: number
+      let originalWidth: number, originalHeight: number
       if (raw) {
         data = result instanceof ArrayBuffer ? result : Array.isArray(result) ? Uint8Array.from(result).buffer : undefined
         if (!data || data.byteLength < 12) throw failure()
@@ -347,9 +352,20 @@ export function nativeScreen(browser: Window = window, privatePackets = false) {
         height = header.getUint32(4, true)
         audioBytes = header.getInt32(8, true)
         offset = 12
-        if (offset + width * height * 4 + Math.max(0, audioBytes) !== data.byteLength) throw failure()
+        const end = offset + width * height * 4 + Math.max(0, audioBytes)
+        // Only GPU-reduced frames have an eight-byte trailer. PCM stays
+        // directly after the pixels even on an in-flight audio opt-out.
+        if (end + 8 === data.byteLength) {
+          originalWidth = header.getUint32(end, true)
+          originalHeight = header.getUint32(end + 4, true)
+        } else if (end === data.byteLength) {
+          originalWidth = width
+          originalHeight = height
+        } else throw failure()
       } else {
         [width, height, audioBytes = 0] = result
+        originalWidth = result[3] ?? width
+        originalHeight = result[4] ?? height
       }
       if (!data) throw failure()
       const now = Math.round(host.performance.now() * 1000)
@@ -360,24 +376,28 @@ export function nativeScreen(browser: Window = window, privatePackets = false) {
       if (firstImage >= 0 && now - firstImage > 1500000) saved = undefined
       if (width === 0 && height === 0) {
         if (!saved || now - lastTimestamp < 80000) return false
-        ;({data, offset, width, height} = saved)
+        ;({data, offset, width, height, originalWidth, originalHeight} = saved)
       }
       // The audio area remains reserved even after the audio track is muted.
       const videoBytes = data.byteLength - offset - (!raw && audioAuthorized ? audioCapacity : 0)
       stage = 'dimensions'
       if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) ||
-          width < 1 || height < 1 || width * height * 4 > videoBytes) throw failure()
+          width < 1 || height < 1 || width * height * 4 > videoBytes ||
+          !Number.isSafeInteger(originalWidth) || !Number.isSafeInteger(originalHeight) ||
+          originalWidth < width || originalHeight < height || originalWidth > 16384 ||
+          originalHeight > 16384 || originalWidth * originalHeight > 8192 * 4320) throw failure()
       const target = change?.resolution ?? resolution
-      const scale = target > 0 ? Math.min(1, target / height) : 1
+      const scale = target > 0 ? Math.min(1, target / originalHeight) : 1
       lastTimestamp = Math.max(lastTimestamp + 1, now)
       if (firstImage < 0) firstImage = now
-      if (now - firstImage <= 1500000) saved = {data, offset, width, height}
-      const pixels = audioAuthorized || offset ? new Uint8Array(data, offset, width * height * 4) : data
+      if (now - firstImage <= 1500000) saved = {data, offset, width, height, originalWidth, originalHeight}
+      const pixels = audioAuthorized || offset || data.byteLength !== width * height * 4
+        ? new Uint8Array(data, offset, width * height * 4) : data
       stage = 'pixels'
       const init: VideoFrameBufferInit = {
         format: 'BGRX', codedWidth: width, codedHeight: height, timestamp: lastTimestamp,
-        displayWidth: Math.max(1, Math.round(width * scale)),
-        displayHeight: Math.max(1, Math.round(height * scale))
+        displayWidth: Math.max(1, Math.round(originalWidth * scale)),
+        displayHeight: Math.max(1, Math.round(originalHeight * scale))
       }
       let frame: VideoFrame
       try {
@@ -405,11 +425,12 @@ export function nativeScreen(browser: Window = window, privatePackets = false) {
       }
       stage = 'writer'
       try { await writer.write(frame) } finally { frame.close() }
-      sourceWidth = width
-      sourceHeight = height
+      sourceWidth = originalWidth
+      sourceHeight = originalHeight
       if (change && change === pendingChange && !closed) {
         resolution = change.resolution
         rate = change.fps
+        if (automaticHint) setHint(rate)
         pendingChange = undefined
         change.resolve()
       }
@@ -424,7 +445,6 @@ export function nativeScreen(browser: Window = window, privatePackets = false) {
       host.addEventListener('pagehide', stop)
       if (canMap) bridge!.addEventListener('sharedbufferreceived', onBuffer)
       void writer.closed.then(stop, stop)
-      if (hint === 'motion' || hint === 'detail' || hint === 'text') track.contentHint = hint
       const requestSound = sound === true && supportsAudio
       stage = 'picker'
       const light = host.document?.documentElement?.classList.contains('theme-light') ||
@@ -446,6 +466,7 @@ export function nativeScreen(browser: Window = window, privatePackets = false) {
         rate = choice.fps
         raw ||= !choice.shared
       }
+      setHint(rate)
       timer = host.setTimeout(stop, 10000)
       stage = 'buffer'
       if (!raw && !buffer && configured) {

@@ -261,19 +261,47 @@
     --mf-raised: var(--dorion-raised, #e6ebf0);
 }
 dialog[data-menus-fr=qualite] {
-    position: fixed; inset: 0; margin: auto; width: min(394px, 94vw);
-    max-width: 94vw; max-height: 90dvh; overflow: auto; padding: 20px;
-    background: var(--mf-panel); border: 1px solid var(--mf-line); border-radius: 10px;
-    color: var(--mf-text); box-shadow: 0 12px 40px #0005;
+    --mf-panel:var(--modal-background,#313338); --mf-text:var(--header-primary,#f2f3f5);
+    --mf-muted:var(--header-secondary,#b5bac1); --mf-line:var(--background-modifier-accent,#ffffff14);
+    --mf-accent:var(--brand-500,#5865f2); --mf-on:white; --mf-focus:var(--focus-primary,#00a8fc);
+    --mf-raised:var(--background-tertiary,#1e1f22); --mf-footer:var(--modal-footer-background,#2b2d31);
+    --mf-hover:var(--background-modifier-hover,#ffffff12);
+    position:fixed; inset:0; margin:auto; width:min(440px,94vw); max-width:94vw;
+    max-height:90dvh; overflow:auto; padding:16px 16px 0; border:0; border-radius:8px;
+    color:var(--mf-text); background:var(--mf-panel); box-shadow:var(--elevation-high,0 8px 24px #0004);
+    font:400 16px/20px var(--font-primary,"Segoe UI",sans-serif);
 }
-dialog[data-menus-fr=qualite]::backdrop {background: #08080880}
+.theme-light dialog[data-menus-fr=qualite],dialog[data-menus-fr=qualite].theme-light {
+    --mf-panel:var(--modal-background,#fff); --mf-text:var(--header-primary,#060607);
+    --mf-muted:var(--header-secondary,#4e5058); --mf-line:var(--background-modifier-accent,#0001);
+    --mf-raised:var(--background-tertiary,#e3e5e8); --mf-footer:var(--modal-footer-background,#f2f3f5);
+    --mf-hover:var(--background-modifier-hover,#0001); --mf-accent:var(--brand-500,#5865f2); --mf-on:white;
+}
+dialog[data-menus-fr=qualite]::backdrop {background:#000a}
+[data-menus-fr=qualite] header {
+    display:flex; align-items:center; justify-content:space-between; margin:0 0 18px;
+    font:700 20px/24px var(--font-display,var(--font-primary,"Segoe UI",sans-serif));
+}
+[data-menus-fr=qualite] header button {
+    font:400 28px/24px var(--font-primary,"Segoe UI",sans-serif); min-height:24px;
+    width:28px; padding:0; color:var(--mf-muted); background:none;
+}
+[data-menus-fr=qualite] footer {
+    display:flex; justify-content:flex-end; align-items:center; gap:8px; flex-wrap:wrap;
+    background:var(--mf-footer); margin:20px -16px 0; padding:16px;
+}
+[data-menus-fr=qualite] footer button {border-radius:3px; min-height:38px; min-width:96px; padding:2px 16px}
+[data-menus-fr=qualite] footer button:not([data-apply]) {background:transparent}
+[data-menus-fr=qualite] footer button:not([data-apply]):hover {text-decoration:underline}
+[data-menus-fr=qualite] [data-heading] {
+    font:700 12px/16px var(--font-primary,"Segoe UI",sans-serif);
+    text-transform:uppercase; letter-spacing:.02em; color:var(--mf-muted);
+}
 [data-menus-fr=qualite] [role=group] {
-    display:grid; grid-template-columns:repeat(auto-fit,minmax(78px,1fr)); gap:8px;
-    margin:8px 0 16px;
+    display:grid; grid-auto-flow:column; grid-auto-columns:minmax(0,1fr);
+    margin:8px 0 16px; background:var(--mf-raised); border-radius:4px;
 }
 [data-rustcord-hidden] {display:none !important}
-[data-menus-fr=qualite] [data-group=resolution] {grid-template-columns:repeat(3,minmax(0,1fr))}
-[data-menus-fr=qualite] [data-group=fps] {grid-template-columns:repeat(auto-fit,minmax(52px,1fr))}
 [data-menus-fr=qualite] input[type=checkbox] {width:17px;height:17px;accent-color:var(--mf-accent)}
 [data-menus-fr=qualite] [data-note] {font-size:13px;line-height:18px;color:var(--mf-muted);margin:8px 0}
 [data-menus-fr=capture-status] {
@@ -294,26 +322,26 @@ dialog[data-menus-fr=qualite]::backdrop {background: #08080880}
     box-sizing:border-box; transition:background-color .12s;
 }
 [data-menus-fr=qualite] [role=group] button {
-    position:relative; padding-inline:4px; min-width:0; min-height:40px;
-    font-variant-numeric:tabular-nums;
+    position:relative; padding:4px 2px; min-width:0; min-height:34px;
+    border:0; border-radius:3px; font:600 14px/18px var(--font-primary,"Segoe UI",sans-serif);
+    color:var(--mf-muted); background:transparent; font-variant-numeric:tabular-nums;
 }
-[data-menus-fr=qualite] [role=group] button[aria-pressed=true]::before {
-    content:""; position:absolute; inset-inline-start:5px; width:2px; height:14px;
-    border-radius:1px; background:currentColor;
-}
+[data-menus-fr=qualite] [role=group] button:hover {background:var(--mf-hover);color:var(--mf-text)}
+[data-menus-fr=qualite] [role=group] button:focus-visible {z-index:1}
 [data-menus-fr=qualite] [role=group] button:disabled {opacity:.72;cursor:wait}
 [data-menus-fr=qualite] [data-apply]:disabled {cursor:wait;opacity:.72}
 [data-menus-fr=qualite] label {cursor:pointer}
 [data-menus-fr=qualite] button:hover, button[data-menus-fr]:hover, [data-menus-fr=versions] :is(button,a):hover {
     background:var(--mf-hover); transition:none;
 }
-[data-menus-fr=qualite] button[aria-pressed=true] {
-    background:var(--mf-choice); border-color:var(--mf-accent); color:var(--mf-accent); font-weight:600;
+[data-menus-fr=qualite] [role=group] button[aria-pressed=true] {
+    background:var(--brand-560,#4752c4); color:white;
 }
 [data-menus-fr=qualite] button[data-apply], [data-menus-fr=versions] [data-primary] {
     background:var(--mf-accent); color:var(--mf-on); text-decoration:none; font-weight:600;
 }
-[data-menus-fr=qualite] button[data-apply]:hover, [data-menus-fr=versions] [data-primary]:hover {
+[data-menus-fr=qualite] button[data-apply]:hover {background:var(--brand-560,#4752c4)}
+[data-menus-fr=versions] [data-primary]:hover {
     background:color-mix(in srgb,var(--mf-accent) 95%,var(--mf-on));
 }
 [data-menus-fr] :is(button,a):focus-visible, button[data-menus-fr]:focus-visible {
@@ -342,9 +370,8 @@ button[data-menus-fr=regler] {
 }
 [data-menus-fr=versions] progress[hidden] {display:none}
 [data-menus-fr=versions] [role=status]:not([aria-busy=true]) {margin-bottom:21px}
-@media(max-width:360px) {
-    dialog[data-menus-fr=qualite] {padding:12px}
-    [data-menus-fr=qualite] [role=group] {gap:6px}
+@media(max-width:405px) {
+    [data-menus-fr=qualite] [data-group=resolution] {grid-auto-flow:row;grid-template-columns:repeat(3,minmax(0,1fr))}
 }
 @media(prefers-reduced-motion:reduce) {
     [data-menus-fr] :is(button,a),button[data-menus-fr] {transition:none}
@@ -520,7 +547,9 @@ button[data-menus-fr=regler] {
                 choices.push([b, name, n]);
                 group.append(b);
             }
-            dialog.append(create("div", label, "font-weight:600"), group);
+            const heading = create("div",label);
+            heading.dataset.heading = "";
+            dialog.append(heading, group);
         }
         options("resolution","Résolution",sizes,n => n ? n+"p" : "Source");
         options("fps","Images par seconde",rates,n => String(n));
@@ -630,7 +659,7 @@ button[data-menus-fr=regler] {
             hint = webShare()?.settings?.store?.contentHint;
         } catch {}
         return {
-            resolution:lastQuality?.resolution ?? (resolutions.includes(settings?.resolution) ? settings.resolution : 0),
+            resolution:lastQuality?.resolution ?? (resolutions.includes(settings?.resolution) ? settings.resolution : undefined),
             fps:lastQuality?.fps ?? (framerates.includes(settings?.fps) ? settings.fps : 30),
             sound:!!options.audio && options.systemAudio !== "exclude" && settings?.soundshareEnabled !== false,
             hint:lastQuality?.hint ?? (hint === "detail" || hint === "motion" ? hint : "")
@@ -735,9 +764,9 @@ button[data-menus-fr=regler] {
         const prefs = initialPreferences(options);
         const pick = window.Dorion?.nativeScreen;
         const direct = canPickWindows(options, pick);
-        // Preserve the user's explicit preference. For screen content,
-        // favour a legible image while the sender estimates bandwidth.
-        if (direct && !prefs.hint) prefs.hint = "detail";
+        // Native capture chooses the hint after the final frame rate is
+        // known. Preserve any explicit WebScreenShare preference.
+        prefs.resolution ??= direct ? 1080 : 0;
         prefs.pcSound = canPickPcSound(options, pick);
         // The WebView picker offers audio only if requested. Keep a saved
         // opt-out unchecked. The native picker has its own per-share choice.
@@ -753,7 +782,7 @@ button[data-menus-fr=regler] {
             const dialog = create("dialog");
             dialog.dataset.menusFr = "qualite";
             dialog.setAttribute("aria-label", "Partager ton écran");
-            dialog.append(create("div", "Partager ton écran", "font-size:20px;font-weight:600;margin-bottom:16px"));
+            dialog.append(create("header", "Partage d’écran"));
             const lock = qualityControls(dialog, resolutions, framerates, prefs, () => {});
             if (offerSound) {
                 const label = create("label", "", "display:flex;align-items:center;gap:8px;margin:12px 0");
@@ -764,7 +793,7 @@ button[data-menus-fr=regler] {
                 label.append(sound, "Partager le son du PC");
                 dialog.append(label);
             }
-            const footer = create("div", "", "display:flex;justify-content:flex-end;gap:8px;margin-top:16px;flex-wrap:wrap");
+            const footer = create("footer");
             const cancel = create("button", "Annuler");
             const start = create("button", "Choisir la source");
             start.dataset.apply = "";
@@ -810,13 +839,16 @@ button[data-menus-fr=regler] {
         dialog.setAttribute("aria-label", "Régler la vidéo du partage");
         const close = create("button", "Fermer");
         close.onclick = () => dialog.close();
-        const title = create("div", "Régler la vidéo", "font-size:20px;line-height:26px;font-weight:600");
-        const caption = create("div", "RustCord · Partage d’écran · Ctrl + Maj + F8", "font-size:12px;line-height:16px;color:var(--mf-muted);margin:4px 0 20px");
-        const footer = create("div", "", "display:flex;justify-content:flex-end;gap:8px;margin-top:20px;flex-wrap:wrap");
+        const title = create("header", "Qualité du stream");
+        const dismiss = create("button","×");
+        dismiss.setAttribute("aria-label","Fermer");
+        dismiss.onclick = close.onclick;
+        title.append(dismiss);
+        const footer = create("footer");
         footer.append(close);
         const info = create("div");
         info.setAttribute("role", "status");
-        dialog.append(title, caption);
+        dialog.append(title);
         let start;
         try { start = currentShare(); } catch (e) { info.textContent = errorText(e); }
         const previous = new WeakMap();
@@ -882,6 +914,43 @@ button[data-menus-fr=regler] {
         document.body.append(dialog);
         dialog.showModal();
     }
+    // Let Discord render the live submenu itself when its components are
+    // available. Keep the dialog for older clients and the keyboard shortcut.
+    function liveQualityItem(React, Menu, original) {
+        const key = "dorion-regler-video";
+        const open = () => setTimeout(videoPanel, 50);
+        const props = {key, id:key, label:"Qualité du stream", icon:original?.icon};
+        if (Menu.MenuRadioItem && Menu.MenuGroup) {
+            try {
+                const start = currentShare();
+                const {sizes,rates} = available(start.track);
+                const state = start.video?.get();
+                if (state && sizes.includes(state.resolution) && rates.includes(state.fps)) {
+                    async function update(resolution, fps) {
+                        try {
+                            await setVideo(start, resolution, fps);
+                            lastQuality = {...lastQuality,resolution,fps};
+                        } catch (e) { captureNotice(errorText(e)); }
+                    }
+                    const group = (name,values,label) => React.createElement(Menu.MenuGroup, {key:name},
+                        ...values.map(value => React.createElement(Menu.MenuRadioItem, {
+                            key:name+value, id:key+"-"+name+"-"+value, group:key+"-"+name,
+                            label:label(value), checked:state[name] === value,
+                            action:() => {
+                                const live = start.video.get();
+                                return update(name === "resolution" ? value : live.resolution, name === "fps" ? value : live.fps);
+                            }
+                        })));
+                    return React.createElement(Menu.MenuItem, props,
+                        React.createElement(Menu.MenuGroup, {key:"settings"},
+                            React.createElement(Menu.MenuItem, {key:"more", id:key+"-more", label:"Régler la vidéo", action:open})),
+                        group("resolution",sizes.slice().reverse(),n => n ? n+"p" : "Source"),
+                        group("fps",rates.slice().reverse(),n => n+" FPS"));
+                }
+            } catch { /* the share may have just ended */ }
+        }
+        return React.createElement(Menu.MenuItem, {...props,label:"Régler la vidéo",action:open});
+    }
     // Remplacer uniquement le sous-menu de qualité du partage local.
     // Les actions indépendantes (son, source, arrêt) restent celles de Discord.
     function canAdjust() {
@@ -915,10 +984,7 @@ button[data-menus-fr=regler] {
             if (i !== -1 && canAdjust() && !hasOtherAction(children[i].props.children)) {
                 const {React, Menu} = common();
                 const audio = audioItems(children[i].props.children);
-                children.splice(i, 1, React.createElement(Menu.MenuItem, {
-                    key: "dorion-regler-video", id: "dorion-regler-video", label: "Régler la vidéo",
-                    action: () => setTimeout(videoPanel, 50)
-                }), ...audio);
+                children.splice(i, 1, liveQualityItem(React, Menu, children[i].props), ...audio);
                 return true;
             }
             return children.some(el => insert(Array.isArray(el) ? el : el?.props?.children));
@@ -993,7 +1059,8 @@ button[data-menus-fr=regler] {
         const items = [...menu.querySelectorAll('[role^="menuitem"]:not([data-menus-fr])')].filter(el => el.closest('[role=menu]') === menu);
         const quality = items.find(el => /(^|-)stream-settings$/.test(el.id) ||
             /^(Qualité du (?:partage|stream)|Stream Quality)$/i.test(el.textContent.trim()));
-        const integrated = items.find(el => el.id.endsWith("dorion-regler-video") || el.textContent.trim() === "Régler la vidéo");
+        const integrated = items.find(el => el.id.endsWith("dorion-regler-video") ||
+            (!el.id.endsWith("dorion-regler-video-more") && el.textContent.trim() === "Régler la vidéo"));
         const rates = items.some(el => /^\d+\s*(fps|i\/s)$/i.test(el.textContent.trim()));
         const sizes = items.some(el => /^\d{3,4}p$/i.test(el.textContent.trim()));
         const streamingMenu = items.some(el => /^(Arrêter de streamer|Stop Streaming)$/i.test(el.textContent.trim())) &&
@@ -1009,7 +1076,7 @@ button[data-menus-fr=regler] {
         // Un sous-menu non remplacé peut aussi contenir des commandes audio.
         const hasSubmenu = quality?.matches('[aria-haspopup]:not([aria-haspopup="false"]),[aria-expanded]') ||
             quality?.querySelector('[role=menu]');
-        quality?.toggleAttribute("data-rustcord-hidden", !hasSubmenu && !!(integrated || local || paid(quality)));
+        if (quality !== integrated) quality?.toggleAttribute("data-rustcord-hidden", !hasSubmenu && !!(integrated || local || paid(quality)));
         const previousMeter = meters.get(menu);
         if (previousMeter) {
             if (previousMeter.local === local && previousMeter.anchor.isConnected) return;

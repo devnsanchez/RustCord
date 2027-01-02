@@ -1,7 +1,10 @@
 //! CPU readback for a single Windows Graphics Capture item approved in RustCord.
 //! The caller owns the MTA and paces reads. No source is selected here.
 
-use super::{FrameRate, Main, active, authorize, readback::Readback};
+use super::{
+  FrameRate, Main, active, authorize,
+  readback::{Readback, Reduction},
+};
 use std::{
   sync::{
     Arc,
@@ -75,6 +78,9 @@ struct Graphics {
   device: ID3D11Device,
   context: ID3D11DeviceContext,
   staging: Readback<ID3D11Texture2D>,
+  staging_size: SizeInt32,
+  reduction: Reduction,
+  hardware: bool,
   size: SizeInt32,
 }
 
@@ -277,12 +283,14 @@ impl Graphics {
         CreateDirect3D11DeviceFromDXGIDevice(&dxgi).and_then(|d| d.cast()),
       )?
     };
-    let staging = stage("d3d.staging", staging_texture(&device, size))?;
     Ok(Self {
       winrt,
       device,
       context,
-      staging: Readback::new(Some(staging)),
+      staging: Readback::new(None),
+      staging_size: size,
+      reduction: Reduction::default(),
+      hardware: driver == D3D_DRIVER_TYPE_HARDWARE,
       size,
     })
   }
@@ -390,9 +398,9 @@ impl Reader {
     self.capture.set_fps(fps);
   }
 
-  pub(super) fn read(&mut self, data: &mut [u8]) -> Result<Option<(u32, u32)>> {
+  pub(super) fn read(&mut self, data: &mut [u8], resolution: u32) -> Result<Option<(u32, u32)>> {
     self.source.ensure_open()?;
-    let frame = self.read_frame(data);
+    let frame = self.read_frame(data, resolution);
     self.source.ensure_open()?;
     if retry_before_first_frame(self.warp_after, Instant::now(), &frame) {
       self.warp_after = None;
@@ -422,7 +430,13 @@ impl Reader {
     }
     match frame {
       Ok(Some(_)) => self.warp_after = None,
-      Ok(None) => self.capture.graphics.staging.idle(Instant::now()),
+      Ok(None) => {
+        let g = &mut self.capture.graphics;
+        g.staging.idle(Instant::now());
+        if g.staging.get().is_none() {
+          g.reduction.clear();
+        }
+      }
       Err(_) => (),
     }
     frame
@@ -432,20 +446,27 @@ impl Reader {
     self.capture.graphics.size
   }
 
-  fn read_frame(&mut self, data: &mut [u8]) -> Result<Option<(u32, u32)>> {
+  fn read_frame(&mut self, data: &mut [u8], resolution: u32) -> Result<Option<(u32, u32)>> {
     let graphics = &mut self.capture.graphics;
     graphics.ensure_live()?;
-    let frame = match self.capture.pool.TryGetNextFrame() {
+    let mut frame = match self.capture.pool.TryGetNextFrame() {
       Ok(frame) => Frame(frame),
       // windows-core translates a successful null WinRT interface to Error::empty.
       Err(e) if e.code() == Error::empty().code() => return Ok(None),
       Err(e) => return stage("wgc.next", Err(e)),
     };
+    // The pool holds two images. After a slow write, use the most recent
+    // one without mapping the older image or spinning on a fast producer.
+    match self.capture.pool.TryGetNextFrame() {
+      Ok(newer) => frame = Frame(newer),
+      Err(e) if e.code() == Error::empty().code() => (),
+      Err(e) => return stage("wgc.next", Err(e)),
+    }
     let size = stage("wgc.content", frame.0.ContentSize())?;
     if size.Width == 0 || size.Height == 0 {
       return Ok(None);
     }
-    let (width, height, bytes) = stage("wgc.dimensions", dimensions(size))?;
+    let (width, height, _) = stage("wgc.dimensions", dimensions(size))?;
     if size != graphics.size {
       // A resized frame can be clipped or contain undefined pixels. Return it
       // before recreating the pool, and wait for a complete frame of this size.
@@ -454,6 +475,7 @@ impl Reader {
       // before recreating the pool. Consecutive resizes need no readback
       // texture at all until a matching, complete frame arrives.
       graphics.staging = Readback::new(None);
+      graphics.reduction.clear();
       stage(
         "wgc.resize",
         self
@@ -464,10 +486,6 @@ impl Reader {
       graphics.size = size;
       return Ok(None);
     }
-    let out = stage(
-      "wgc.capacity",
-      data.get_mut(..bytes).ok_or_else(|| E_BOUNDS.into()),
-    )?;
     let access: IDirect3DDxgiInterfaceAccess =
       stage("wgc.surface", frame.0.Surface().and_then(|s| s.cast()))?;
     let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -480,6 +498,25 @@ impl Reader {
       || desc.SampleDesc.Count != 1
     {
       return stage("d3d.format", Err(E_FAIL.into()));
+    }
+    let target = super::output_size(size, resolution);
+    let scaled = if graphics.hardware {
+      graphics
+        .reduction
+        .run(&graphics.device, &graphics.context, &source, size, target)
+    } else {
+      None
+    };
+    let size = if scaled.is_some() { target } else { size };
+    let source = scaled.as_ref().unwrap_or(&source);
+    let (width, height, bytes) = dimensions(size)?;
+    let out = stage(
+      "wgc.capacity",
+      data.get_mut(..bytes).ok_or_else(|| E_BOUNDS.into()),
+    )?;
+    if graphics.staging_size != size {
+      graphics.staging = Readback::new(None);
+      graphics.staging_size = size;
     }
     let region = D3D11_BOX {
       right: width,
@@ -497,7 +534,7 @@ impl Reader {
     unsafe {
       graphics
         .context
-        .CopySubresourceRegion(staging, 0, 0, 0, 0, &source, 0, Some(&region));
+        .CopySubresourceRegion(staging, 0, 0, 0, 0, source, 0, Some(&region));
       stage(
         "d3d.map",
         graphics

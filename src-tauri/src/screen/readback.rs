@@ -1,6 +1,48 @@
 //! A staging texture is scratch space for one copy, never the canonical
 //! last frame. Keep it warm for movement but return it after a quiet spell.
+use ::windows::{
+  Graphics::SizeInt32,
+  Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D},
+};
 use std::time::{Duration, Instant};
+
+// Keep device-specific state only while downscaling. On unsupported hardware
+// switch back to native-size readback and WebCodecs for the rest of the share.
+#[derive(Default)]
+pub(super) struct Reduction {
+  active: Option<Box<super::scale::Scaler>>,
+  disabled: bool,
+}
+
+impl Reduction {
+  pub(super) fn clear(&mut self) {
+    self.active = None;
+  }
+
+  pub(super) fn run(
+    &mut self,
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    source: &ID3D11Texture2D,
+    input: SizeInt32,
+    output: SizeInt32,
+  ) -> Option<ID3D11Texture2D> {
+    if input == output || self.disabled {
+      self.clear();
+      return None;
+    }
+    let scaler = self.active.get_or_insert_with(Box::default);
+    match scaler.scale(device, context, source, input, output) {
+      Ok(texture) => Some(texture),
+      Err(e) => {
+        crate::log!("RustCord share scale 0x{:08X}", e.code().0);
+        self.clear();
+        self.disabled = true;
+        None
+      }
+    }
+  }
+}
 
 const IDLE: Duration = Duration::from_secs(3);
 // A source that updates every few seconds must not churn full-size textures.

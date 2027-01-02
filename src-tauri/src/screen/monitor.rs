@@ -4,7 +4,7 @@
 //! No display is opened here until consent and the first frame request.
 use super::{
   FrameRate, pixels,
-  readback::Readback,
+  readback::{Readback, Reduction},
   sources::{Source, Target},
   windows as wgc,
 };
@@ -72,15 +72,15 @@ impl Reader {
     }
   }
   /// Resolve the actual size before the worker chooses a video/PCM split.
-  pub(super) fn prepare(&mut self) -> Result<SizeInt32> {
+  pub(super) fn prepare(&mut self, resolution: u32) -> Result<SizeInt32> {
     match self {
       Self::Item(reader) => Ok(reader.size()),
-      Self::Desktop(reader) => reader.prepare().map_err(classify),
+      Self::Desktop(reader) => reader.prepare(resolution).map_err(classify),
     }
   }
-  pub(super) fn read(&mut self, out: &mut [u8]) -> Result<Option<(u32, u32)>> {
+  pub(super) fn read(&mut self, out: &mut [u8], resolution: u32) -> Result<Option<(u32, u32)>> {
     match self {
-      Self::Item(reader) => reader.read(out),
+      Self::Item(reader) => reader.read(out, resolution),
       Self::Desktop(reader) => reader.read(out).map_err(classify),
     }
   }
@@ -202,6 +202,8 @@ fn pointer_only(info: &DXGI_OUTDUPL_FRAME_INFO) -> bool {
 pub(super) struct Desktop {
   duplication: IDXGIOutputDuplication,
   staging: Readback<ID3D11Texture2D>,
+  reduction: Reduction,
+  input: Option<Layout>,
   // Keep the last complete layout even while the readback cache is empty.
   layout: Option<Layout>,
   pending: bool,
@@ -250,6 +252,8 @@ impl Desktop {
       let reader = Self {
         duplication,
         staging: Readback::new(None),
+        reduction: Reduction::default(),
+        input: None,
         layout: None,
         pending: false,
         context,
@@ -278,7 +282,7 @@ impl Desktop {
     Ok(())
   }
 
-  fn prepare(&mut self) -> Result<SizeInt32> {
+  fn prepare(&mut self, resolution: u32) -> Result<SizeInt32> {
     // A static screen is not required to deliver a second frame. Stage the
     // first image once and keep it through any IPC buffer enlargement.
     self.verify()?;
@@ -304,16 +308,36 @@ impl Desktop {
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     // SAFETY: a successful AcquireNextFrame pins this single BGRA surface.
     unsafe { texture.GetDesc(&mut desc) };
-    let layout = Layout::from_texture(&desc, self.rotation)?;
-    if self.layout != Some(layout) {
-      self.staging = Readback::new(None);
-    } else if pointer_only(&info) {
+    let input = Layout::from_texture(&desc, self.rotation)?;
+    if self.input == Some(input) && pointer_only(&info) {
       // The PCM reader, periodic refresh and live quality changes still run.
       self.verify()?;
       frame.release()?;
       return Ok(self.size);
     }
     self.verify()?;
+    let display = super::output_size(input.display, resolution);
+    let raw = oriented_size(display, self.rotation)?;
+    let scaled = if input.format == DXGI_FORMAT_B8G8R8A8_UNORM {
+      self
+        .reduction
+        .run(&self.device, &self.context, &texture, input.raw, raw)
+    } else {
+      self.reduction.clear();
+      None
+    };
+    let layout = if scaled.is_some() {
+      Layout {
+        raw,
+        display,
+        format: input.format,
+      }
+    } else {
+      input
+    };
+    if self.layout != Some(layout) {
+      self.staging = Readback::new(None);
+    }
     self
       .staging
       .prepare(|| wgc::staging_texture_for(&self.device, layout.raw, layout.format))?;
@@ -321,13 +345,21 @@ impl Desktop {
     // SAFETY: both resources belong to this device. Subresource zero has the
     // exact format/extent checked above, even with multiple mips or slices.
     unsafe {
-      self
-        .context
-        .CopySubresourceRegion(staging, 0, 0, 0, 0, &texture, 0, None);
+      self.context.CopySubresourceRegion(
+        staging,
+        0,
+        0,
+        0,
+        0,
+        scaled.as_ref().unwrap_or(&texture),
+        0,
+        None,
+      );
     }
     frame.release()?;
     self.layout = Some(layout);
-    self.size = layout.display;
+    self.input = Some(input);
+    self.size = input.display;
     self.pending = true;
     Ok(self.size)
   }
@@ -335,6 +367,9 @@ impl Desktop {
   fn read(&mut self, out: &mut [u8]) -> Result<Option<(u32, u32)>> {
     if !self.pending {
       self.staging.idle(std::time::Instant::now());
+      if self.staging.get().is_none() {
+        self.reduction.clear();
+      }
       return Ok(None);
     }
     let texture = self.staging.get().ok_or(E_POINTER)?;
@@ -354,7 +389,10 @@ impl Desktop {
       self.device.GetDeviceRemovedReason()?;
     }
     self.pending = false;
-    Ok(Some((self.size.Width as u32, self.size.Height as u32)))
+    Ok(Some((
+      layout.display.Width as u32,
+      layout.display.Height as u32,
+    )))
   }
 }
 
@@ -474,10 +512,22 @@ mod tests {
     assert!(pointer_only(&update));
     for info in [
       DXGI_OUTDUPL_FRAME_INFO::default(),
-      DXGI_OUTDUPL_FRAME_INFO { LastPresentTime: 123, ..update },
-      DXGI_OUTDUPL_FRAME_INFO { AccumulatedFrames: 1, ..update },
-      DXGI_OUTDUPL_FRAME_INFO { TotalMetadataBufferSize: 64, ..update },
-      DXGI_OUTDUPL_FRAME_INFO { ProtectedContentMaskedOut: BOOL(1), ..update },
+      DXGI_OUTDUPL_FRAME_INFO {
+        LastPresentTime: 123,
+        ..update
+      },
+      DXGI_OUTDUPL_FRAME_INFO {
+        AccumulatedFrames: 1,
+        ..update
+      },
+      DXGI_OUTDUPL_FRAME_INFO {
+        TotalMetadataBufferSize: 64,
+        ..update
+      },
+      DXGI_OUTDUPL_FRAME_INFO {
+        ProtectedContentMaskedOut: BOOL(1),
+        ..update
+      },
     ] {
       assert!(!pointer_only(&info));
     }

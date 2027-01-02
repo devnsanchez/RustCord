@@ -8,6 +8,7 @@ mod pixels;
 #[cfg(test)]
 mod preview;
 mod readback;
+mod scale;
 mod sources;
 mod windows;
 use self::audio::AudioReader;
@@ -72,6 +73,7 @@ impl FrameRate {
 struct Frame {
   raw: bool,
   fps: Option<FrameRate>,
+  resolution: Option<u32>,
   refresh: bool,
   reply: oneshot::Sender<Reply<Response>>,
 }
@@ -253,6 +255,25 @@ fn capacity(w: i32, h: i32) -> Reply<usize> {
     return Err("size");
   }
   Ok(w as usize * h as usize * 4)
+}
+
+fn valid_height(value: u32) -> bool {
+  matches!(value, 0 | 480 | 720 | 1080 | 1440 | 2160)
+}
+
+// Called only with positive dimensions validated by capacity(). Match
+// WebCodecs' display aspect ratio, including portrait and ultrawide sources.
+fn output_size(
+  input: ::windows::Graphics::SizeInt32,
+  height: u32,
+) -> ::windows::Graphics::SizeInt32 {
+  if height == 0 || height >= input.Height as u32 {
+    return input;
+  }
+  ::windows::Graphics::SizeInt32 {
+    Width: ((input.Width * height as i32 + input.Height / 2) / input.Height).max(1),
+    Height: height as i32,
+  }
 }
 
 #[tauri::command]
@@ -449,7 +470,7 @@ impl PcSound {
 
 // If shared memory is unavailable, return only the active image and PCM
 // bytes in a single binary response. Never send padding or previous samples.
-fn packet(info: FrameInfo, video: &[u8], pcm: &[u8]) -> Reply<Vec<u8>> {
+fn packet(info: FrameInfo, video: &[u8], pcm: &[u8], source: Option<(u32, u32)>) -> Reply<Vec<u8>> {
   let (w, h, n) = info;
   let pixels = (w as usize)
     .checked_mul(h as usize)
@@ -459,13 +480,17 @@ fn packet(info: FrameInfo, video: &[u8], pcm: &[u8]) -> Reply<Vec<u8>> {
   let samples = pcm.get(..n.max(0) as usize).ok_or("size")?;
   let mut out = Vec::new();
   out
-    .try_reserve_exact(12 + pixels.len() + samples.len())
+    .try_reserve_exact(12 + pixels.len() + samples.len() + if source.is_some() { 8 } else { 0 })
     .map_err(|_| "memory")?;
   out.extend_from_slice(&w.to_le_bytes());
   out.extend_from_slice(&h.to_le_bytes());
   out.extend_from_slice(&n.to_le_bytes());
   out.extend_from_slice(pixels);
   out.extend_from_slice(samples);
+  if let Some((width, height)) = source {
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+  }
   Ok(out)
 }
 
@@ -608,6 +633,7 @@ fn serve(
   let first = frames.recv_timeout(IDLE).map_err(|_| "closed")?;
   let mut raw = first.raw;
   let mut refresh = first.refresh;
+  let mut resolution = first.resolution.unwrap_or(choice.resolution);
   fps.update(first.fps);
   replies.frame = Some(first.reply);
   if replies.frame.as_ref().is_none_or(|tx| tx.is_closed()) {
@@ -643,6 +669,7 @@ fn serve(
   };
   let mut next = Instant::now();
   let mut last_frame = None;
+  let mut last_source = None;
   let mut sent = next;
   let mut waiting_since = next;
   let mut live = false;
@@ -658,13 +685,13 @@ fn serve(
     // Keep using shared memory on growth when the consumer supports it.
     // DXGI holds on to this very image while we prepare its destination.
     // The logical monitor rectangle need not match the texture in pixels.
-    let size = reader.prepare().map_err(frame_error)?;
+    let size = reader.prepare(resolution).map_err(frame_error)?;
     let needed = capacity(size.Width, size.Height)?;
     let shrink = reclaim.due(
       polled_at,
       video_len,
       (size.Width as u32, size.Height as u32),
-      last_frame,
+      last_source,
     );
     if needed > video_len || shrink {
       authorize(&window)?;
@@ -672,6 +699,7 @@ fn serve(
       if !shrink {
         mapping = None;
         last_frame = None;
+        last_source = None;
         // WGC can take another poll to deliver a complete resized image.
         waiting_since = Instant::now();
       }
@@ -701,6 +729,7 @@ fn serve(
             let request = frames.recv_timeout(IDLE).map_err(|_| "closed")?;
             replies.frame = Some(request.reply);
             raw = request.raw;
+            resolution = request.resolution.unwrap_or(resolution);
             refresh = shrink || request.refresh;
             if fps.update(request.fps) {
               reader.set_fps(fps);
@@ -724,7 +753,9 @@ fn serve(
         // Binary replies can instead move to a smaller local backing store.
         let mut smaller = Vec::new();
         if smaller.try_reserve_exact(needed + extra).is_ok() {
-          let old = mapping.as_mut().map_or(local.as_mut_slice(), Mapping::bytes);
+          let old = mapping
+            .as_mut()
+            .map_or(local.as_mut_slice(), Mapping::bytes);
           smaller.extend_from_slice(&old[..needed]);
           smaller.resize(needed + extra, 0);
           mapping = None;
@@ -739,9 +770,10 @@ fn serve(
       None => local.as_mut_slice(),
     };
     let (video, audio) = bytes.split_at_mut(video_len);
-    let frame = match reader.read(video) {
+    let frame = match reader.read(video, resolution) {
       Ok(Some(dims)) => {
         last_frame = Some(dims);
+        last_source = Some((size.Width as u32, size.Height as u32));
         sent = Instant::now();
         Ok(dims)
       }
@@ -758,8 +790,11 @@ fn serve(
     // Audio keeps flowing even when WGC has no new pixels to deliver.
     let frame = frame.and_then(|(w, h)| {
       let n = pc.copy(id, audio, last_frame.is_some());
+      let original = last_source.filter(|&dims| w != 0 && dims != (w, h));
       if raw || !choice.shared {
-        packet((w, h, n), video, audio).map(Response::new)
+        packet((w, h, n), video, audio, original).map(Response::new)
+      } else if let Some((sw, sh)) = original {
+        Ok(Response::new(format!("[{w},{h},{n},{sw},{sh}]")))
       } else {
         Ok(Response::new(format!("[{w},{h},{n}]")))
       }
@@ -782,6 +817,10 @@ fn serve(
     };
     raw = request.raw;
     refresh = request.refresh;
+    if let Some(height) = request.resolution {
+      refresh |= resolution != height;
+      resolution = height;
+    }
     replies.frame = Some(request.reply);
     if fps.update(request.fps) {
       reader.set_fps(fps);
@@ -853,9 +892,7 @@ pub async fn rustcord_screen_pick(
     shared: shared.unwrap_or(true),
     desktop: false,
     light: light.unwrap_or(false),
-    resolution: resolution
-      .filter(|v| matches!(v, 0 | 480 | 720 | 1080 | 1440 | 2160))
-      .unwrap_or(0),
+    resolution: resolution.filter(|&v| valid_height(v)).unwrap_or(0),
   };
   let (sender, frames) = mpsc::sync_channel(1);
   let (tx, rx) = oneshot::channel();
@@ -904,12 +941,16 @@ pub async fn rustcord_screen_frame(
   id: String,
   raw: Option<bool>,
   fps: Option<u32>,
+  resolution: Option<u32>,
   refresh: Option<bool>,
 ) -> Reply<Response> {
   if window.label() != "main" {
     return Err("origin");
   }
   let fps = fps.map(FrameRate::new).transpose()?;
+  if resolution.is_some_and(|v| !valid_height(v)) {
+    return Err("request");
+  }
   let raw = raw.unwrap_or(false);
   if raw {
     authorize(&window)?;
@@ -921,6 +962,7 @@ pub async fn rustcord_screen_frame(
     session.queue(Frame {
       raw,
       fps,
+      resolution,
       refresh: refresh.unwrap_or(false),
       reply: tx,
     })?;
@@ -1047,6 +1089,7 @@ mod tests {
     let request = || Frame {
       raw: false,
       fps: None,
+      resolution: None,
       refresh: false,
       reply: oneshot::channel().0,
     };
@@ -1078,14 +1121,45 @@ mod tests {
 
   #[test]
   fn binary_frames_exclude_unused_pixels_and_audio() {
-    let raw = packet((1, 1, 4), &[1, 2, 3, 4, 99], &[5, 6, 7, 8, 99]).unwrap();
+    let raw = packet((1, 1, 4), &[1, 2, 3, 4, 99], &[5, 6, 7, 8, 99], None).unwrap();
     assert_eq!(
       raw,
       [1, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]
     );
-    assert_eq!(packet((0, 0, -1), &[99], &[99]).unwrap().len(), 12);
-    assert!(packet((4, 4, 0), &[0; 4], &[]).is_err());
-    assert!(packet((0, 0, 8), &[], &[0; 4]).is_err());
+    assert_eq!(packet((0, 0, -1), &[99], &[99], None).unwrap().len(), 12);
+    assert!(packet((4, 4, 0), &[0; 4], &[], None).is_err());
+    assert!(packet((0, 0, 8), &[], &[0; 4], None).is_err());
+    let scaled = packet(
+      (1, 1, 4),
+      &[1, 2, 3, 4, 99],
+      &[5, 6, 7, 8, 99],
+      Some((4, 3)),
+    )
+    .unwrap();
+    assert_eq!(&scaled[..raw.len()], &raw);
+    assert_eq!(&scaled[raw.len()..], &[4, 0, 0, 0, 3, 0, 0, 0]);
+  }
+
+  #[test]
+  fn gpu_size_is_bounded_and_preserves_orientation() {
+    let size = |x, y| ::windows::Graphics::SizeInt32 {
+      Width: x,
+      Height: y,
+    };
+    for (input, height, output) in [
+      (size(3840, 2160), 1080, size(1920, 1080)),
+      (size(3840, 2160), 720, size(1280, 720)),
+      (size(2560, 1440), 0, size(2560, 1440)),
+      (size(1080, 1920), 720, size(405, 720)),
+      (size(1280, 720), 1080, size(1280, 720)),
+      (size(1, 8192), 480, size(1, 480)),
+      (size(1366, 768), 480, size(854, 480)),
+    ] {
+      assert!(valid_height(height));
+      assert_eq!(output_size(input, height), output);
+    }
+    assert!(!valid_height(721));
+    assert!(!valid_height(u32::MAX));
   }
   #[test]
   fn sound_requires_an_active_session_consent_and_video() {

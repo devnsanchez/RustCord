@@ -17,7 +17,9 @@ test('native private selection is independent of the WebView2 renderer and Windo
   assert.match(panel, /role: Role/)
   assert.match(panel, /Some\(owner\)/)
   assert.match(panel, /run_on_main_thread/)
-  assert.match(panel, /LBS_OWNERDRAWFIXED/)
+  assert.match(panel, /BS_OWNERDRAW/)
+  assert.match(panel, /SetDlgItemTextW\(dlg/)
+  assert.doesNotMatch(panel + paint, /PrintWindow|BitBlt|GetWindowDC|GetDC\(|GetDesktopWindow|DwmRegisterThumbnail/)
   assert.doesNotMatch(panel, /LBS_SORT|WS_CAPTION|[Nn]itro/)
   const consent = share.indexOf('options::choose(')
   const claim = share.indexOf('advance(id, Phase::Selected)')
@@ -27,24 +29,21 @@ test('native private selection is independent of the WebView2 renderer and Windo
   assert.doesNotMatch(sources, /tauri::command|serde::Serialize/)
 })
 
-test('the native dialog matches the dark and light RustCord theme tokens', () => {
-  const keys = ['frame', 'panel', 'surface', 'raised', 'line', 'accent', 'ink', 'muted']
-  const css = read('src/extra.css')
-  const cssValues = key => Array.from(css.matchAll(new RegExp('--dorion-' + key + ':\\s*#([0-9a-f]{3,6})','g')), match =>
-    match[1].length === 3 ? [...match[1]].map(c => c+c).join('') : match[1])
-  for (const key of keys) {
-    const colors = cssValues(key).slice(0,2)
-    assert.equal(colors.length,2)
-    for (const value of colors) assert.ok(paint.includes(key + ': rgb(0x' + value + ')'), key + ' #' + value)
+test('the source grid and quality page have distinct controls and a common Discord palette', () => {
+  for (const [key, dark, light] of [
+    ['frame','2b2d31','f2f3f5'], ['panel','313338','ffffff'], ['surface','1e1f22','ebedef'],
+    ['ink','f2f3f5','060607'], ['muted','b5bac1','4e5058'], ['accent','5865f2','5865f2'],
+  ]) {
+    for (const value of [dark, light]) assert.ok(paint.includes(key + ': rgb(0x' + value + ')'), key + ' #' + value)
   }
-  const menus = read('src-tauri/injection/rustcord/menus.js')
-  for (const key of ['accent', 'ink', 'muted', 'raised', 'line', 'outline', 'on', 'panel']) {
-    assert.ok(menus.includes('var(--dorion-' + key + ','), key)
-  }
-  assert.deepEqual(cssValues('outline'), ['c8e5ff', '114574'])
-  assert.deepEqual(cssValues('accent'), ['92c8f6', '185a8d'])
-  assert.ok(css.includes(':not([data-rustcord-custom])'))
-  for(const label of ['Écrans','Applications','Résolution','Images par seconde (IPS)','Partager le son','Uniquement cette application','Exclure les voix Discord','Annuler','Partager']) {
+  assert.match(panel, /Sources,\s*Role::Source,\s*TILE/)
+  assert.match(panel, /Settings,\s*Role::Current,\s*CHANGE/)
+  assert.match(panel, /BACK \| CHANGE => model.selected.set\(None\)/)
+  assert.match(panel, /SHARE => model.selection\(\).is_some\(\)/)
+  assert.match(panel, /PAGE_SIZE: u16 = 4/)
+  assert.match(panel, /SMOOTH => \(p.resolution, p.fps\) == \(720, 60\)/)
+  assert.match(panel, /TEXT => \(p.resolution, p.fps\) == \(1080, 30\)/)
+  for(const label of ['Partage d’écran','Écrans','Applications','Résolution','Images par seconde','Partager le son','Uniquement cette application','Exclure les voix Discord','Annuler','Retour','Go Live','Vidéo fluide','Texte net']) {
     assert.ok(panel.includes('"' + label + '"'),label)
   }
 })

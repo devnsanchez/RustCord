@@ -24,6 +24,10 @@ pub(super) enum Role {
   Title,
   Tab,
   Source,
+  Display,
+  Current,
+  Arrow,
+  Page,
   Segment,
   Sound,
   Cancel,
@@ -46,6 +50,7 @@ struct Palette {
   raised: COLORREF,
   line: COLORREF,
   accent: COLORREF,
+  inactive: COLORREF,
   selected: COLORREF,
   ink: COLORREF,
   muted: COLORREF,
@@ -53,33 +58,35 @@ struct Palette {
 }
 
 impl Palette {
-  // Selected controls mix 12% accent over the panel, as in src/extra.css.
+  // Discord's sharing surfaces are independent of the RustApps window chrome.
   fn new(light: bool) -> Self {
     if light {
       Self {
-        frame: rgb(0xf2f5f8),
+        frame: rgb(0xf2f3f5),
         panel: rgb(0xffffff),
-        surface: rgb(0xffffff),
-        raised: rgb(0xe6ebf0),
-        line: rgb(0xd3dae0),
-        accent: rgb(0x185a8d),
-        selected: rgb(0xe3ebf1),
-        ink: rgb(0x18222c),
-        muted: rgb(0x505f6f),
+        surface: rgb(0xebedef),
+        raised: rgb(0xe3e5e8),
+        line: rgb(0xd9dbdf),
+        accent: rgb(0x5865f2),
+        inactive: rgb(0xcacdf9),
+        selected: rgb(0x4752c4),
+        ink: rgb(0x060607),
+        muted: rgb(0x4e5058),
         inverse: rgb(0xffffff),
       }
     } else {
       Self {
-        frame: rgb(0x111419),
-        panel: rgb(0x191d23),
-        surface: rgb(0x191d23),
-        raised: rgb(0x242a32),
-        line: rgb(0x303740),
-        accent: rgb(0x92c8f6),
-        selected: rgb(0x28323c),
-        ink: rgb(0xf2f5f8),
-        muted: rgb(0xaab5c2),
-        inverse: rgb(0x101b25),
+        frame: rgb(0x2b2d31),
+        panel: rgb(0x313338),
+        surface: rgb(0x1e1f22),
+        raised: rgb(0x404249),
+        line: rgb(0x3f4147),
+        accent: rgb(0x5865f2),
+        inactive: rgb(0x39417f),
+        selected: rgb(0x4752c4),
+        ink: rgb(0xf2f3f5),
+        muted: rgb(0xb5bac1),
+        inverse: rgb(0xffffff),
       }
     }
   }
@@ -88,6 +95,7 @@ impl Palette {
 pub(super) struct Paint {
   colors: Palette,
   panel: HBRUSH,
+  footer: HBRUSH,
   fonts: RefCell<Vec<(i32, bool, HFONT)>>,
 }
 
@@ -100,6 +108,7 @@ impl Drop for Paint {
         let _ = DeleteObject(font.into());
       }
       let _ = DeleteObject(self.panel.into());
+      let _ = DeleteObject(self.footer.into());
     }
   }
 }
@@ -112,9 +121,18 @@ impl Paint {
     if panel.is_invalid() {
       return None;
     }
+    // SAFETY: both brushes are private GDI resources owned by this painter.
+    let footer = unsafe { CreateSolidBrush(colors.frame) };
+    if footer.is_invalid() {
+      unsafe {
+        let _ = DeleteObject(panel.into());
+      }
+      return None;
+    }
     Some(Self {
       colors,
       panel,
+      footer,
       fonts: RefCell::new(Vec::new()),
     })
   }
@@ -166,6 +184,23 @@ impl Paint {
   }
 
   /// # Safety
+  /// Use only with a borrowed WM_ERASEBKGND DC or a private memory bitmap.
+  pub(super) unsafe fn background(&self, dc: HDC, area: RECT, footer: u16, height: u16) {
+    let edge = area.top + (area.bottom - area.top) * i32::from(footer) / i32::from(height);
+    unsafe {
+      FillRect(
+        dc,
+        &RECT {
+          bottom: edge,
+          ..area
+        },
+        self.panel,
+      );
+      FillRect(dc, &RECT { top: edge, ..area }, self.footer);
+    }
+  }
+
+  /// # Safety
   /// The WM_DRAWITEM device context and item must be valid until return.
   pub(super) unsafe fn draw(
     &self,
@@ -188,8 +223,10 @@ impl Paint {
     let dlu = match role {
       Role::Title => 16,
       Role::Label => 11,
-      Role::Source | Role::Hint => 28,
-      Role::Sound => 30,
+      Role::Source | Role::Display => 69,
+      Role::Hint => 14,
+      Role::Page | Role::Arrow | Role::Segment => 18,
+      Role::Sound => 21,
       _ => 20,
     };
     // Eight vertical dialog units equal one line of the dialog font. Use
@@ -202,14 +239,15 @@ impl Paint {
     };
     unsafe {
       IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
-      FillRect(dc, &r, self.panel);
+      let brush = if matches!(role, Role::Cancel | Role::Share) {
+        self.footer
+      } else {
+        self.panel
+      };
+      FillRect(dc, &r, brush);
       SetBkMode(dc, TRANSPARENT);
       SelectObject(dc, GetStockObject(DC_BRUSH));
       SelectObject(dc, GetStockObject(DC_PEN));
-    }
-    // Empty list boxes can request focus-only painting with itemID == -1.
-    if role == Role::Source && (item.itemID == u32::MAX || text.is_empty()) {
-      return;
     }
     row.draw(r, item.itemState.0, role, text, detail, selected);
   }
@@ -291,145 +329,272 @@ impl Row<'_> {
     let hot = !disabled && state & (ODS_HOTLIGHT.0 | ODS_SELECTED.0) != 0;
     let ink = if disabled { c.muted } else { c.ink };
     let active = selected && !disabled;
-    let edge = if active { c.accent } else { c.line };
-    let fill = if disabled {
-      c.frame
-    } else if active {
-      c.selected
-    } else if hot {
-      c.raised
-    } else {
-      c.surface
-    };
     let one = px(1);
-    let card = |area| {
-      self.round(area, px(8), edge);
-      self.round(inset(area, one, one), px(7), fill);
-    };
     let mid = r.top + (r.bottom - r.top) / 2;
     match role {
-      Role::Title => self.text(r, text, 22, true, ink, false),
-      Role::Label => self.text(r, text, 14, true, ink, false),
-      Role::Hint => self.text(r, text, 13, false, c.muted, false),
-      Role::Tab => {
-        let height = if active { px(3) } else { one };
-        let bar = RECT {
-          top: r.bottom - height,
-          ..r
-        };
-        self.round(bar, one, edge);
+      Role::Title => self.text(r, text, 24, true, ink, true),
+      Role::Label => self.text(r, &text.to_uppercase(), 13, true, c.muted, false),
+      Role::Hint => self.text(r, text, 16, false, c.muted, true),
+      Role::Page => self.text(r, text, 14, false, c.muted, true),
+      Role::Arrow => {
+        if hot {
+          self.round(r, px(4), c.raised);
+        }
         self.text(
-          inset(r, px(3), 0),
+          r,
           text,
-          15,
+          24,
+          false,
+          if disabled { c.line } else { ink },
+          true,
+        );
+      }
+      Role::Tab => {
+        self.round(
+          RECT {
+            top: r.bottom - if active { px(3) } else { one },
+            ..r
+          },
+          one,
+          if active { c.accent } else { c.line },
+        );
+        self.text(
+          inset(r, px(2), 0),
+          text,
+          16,
           true,
           if active || hot { ink } else { c.muted },
           true,
         );
       }
-      Role::Source | Role::Sound => {
-        let source = role == Role::Source;
-        let mut lines = inset(r, if source { px(13) } else { px(4) }, px(6));
-        if source {
-          card(inset(r, one, px(2)));
-          let size = px(17);
-          let top = mid - size / 2;
-          let right = lines.right;
-          let radio = RECT {
-            left: right - size,
-            top,
-            right,
-            bottom: top + size,
-          };
-          self.round(radio, size, if active { c.accent } else { c.muted });
-          let ring = if active { px(5) } else { px(2) };
-          self.round(inset(radio, ring, ring), size, fill);
-          lines.right -= size + px(10);
-        } else {
+      Role::Source | Role::Display => {
+        let title = RECT {
+          top: r.bottom - px(25),
+          ..r
+        };
+        let tile = RECT {
+          bottom: title.top - px(3),
+          ..r
+        };
+        self.round(tile, px(5), if hot { c.accent } else { c.surface });
+        self.round(
+          inset(tile, px(2), px(2)),
+          px(4),
+          if hot { c.raised } else { c.surface },
+        );
+        let center = (r.left + r.right) / 2;
+        let icon = RECT {
+          left: center - px(56),
+          right: center + px(56),
+          top: tile.top + px(12),
+          bottom: tile.bottom - px(32),
+        };
+        if role == Role::Display {
+          self.round(icon, px(4), c.muted);
+          let display = inset(icon, px(3), px(3));
+          self.round(display, px(2), c.selected);
+          self.text(
+            display,
+            text.split_whitespace().last().unwrap_or(""),
+            23,
+            true,
+            c.inverse,
+            true,
+          );
           self.round(
             RECT {
-              bottom: r.top + one,
-              ..r
+              left: center - px(4),
+              right: center + px(4),
+              top: icon.bottom,
+              bottom: icon.bottom + px(6),
             },
             one,
-            c.line,
+            c.muted,
           );
-          let size = px(24);
-          let top = mid - size / 2;
-          let right = lines.right;
-          let rail = RECT {
-            left: right - px(43),
-            top,
-            right,
-            bottom: top + size,
-          };
           self.round(
-            rail,
-            size,
-            if active {
-              c.accent
-            } else if disabled {
-              c.line
-            } else {
-              rgb(0x737373)
+            RECT {
+              left: center - px(15),
+              right: center + px(15),
+              top: icon.bottom + px(6),
+              bottom: icon.bottom + px(9),
             },
+            one,
+            c.muted,
           );
-          let mut knob = inset(rail, px(3), px(3));
-          let diameter = knob.bottom - knob.top;
-          if selected {
-            knob.left = knob.right - diameter;
-          } else {
-            knob.right = knob.left + diameter;
-          }
-          self.round(knob, size, if active { c.inverse } else { rgb(0xffffff) });
-          lines.right = rail.left - px(12);
-        }
-        if detail.is_empty() {
-          self.text(lines, text, 15, true, ink, false);
         } else {
+          // A local application glyph avoids reading source pixels. The
+          // title and dimensions below it identify the exact window.
+          let initial = text.chars().find(|c| c.is_alphanumeric()).unwrap_or('•');
+          let tints = [0x4752c4, 0x206b59, 0x89529e, 0xa44258, 0x2165a8];
+          let tint = rgb(tints[initial as usize % tints.len()]);
+          self.round(icon, px(4), tint);
+          self.round(
+            RECT {
+              top: icon.top + px(11),
+              ..icon
+            },
+            px(2),
+            c.frame,
+          );
+          for i in 0..3 {
+            let left = icon.left + px(5 + i * 6);
+            self.round(
+              RECT {
+                left,
+                right: left + px(3),
+                top: icon.top + px(4),
+                bottom: icon.top + px(7),
+              },
+              px(2),
+              c.inverse,
+            );
+          }
           self.text(
             RECT {
-              bottom: mid + one,
-              ..lines
+              top: icon.top + px(11),
+              ..icon
             },
-            text,
-            15,
+            &initial.to_uppercase().to_string(),
+            23,
             true,
             ink,
-            false,
-          );
-          self.text(
-            RECT {
-              top: mid + one,
-              ..lines
-            },
-            detail,
-            13,
-            false,
-            c.muted,
-            false,
+            true,
           );
         }
-      }
-      Role::Segment => {
-        card(r);
         self.text(
-          inset(r, px(3), 0),
-          text,
+          RECT {
+            top: tile.bottom - px(20),
+            ..tile
+          },
+          detail,
+          13,
+          false,
+          c.muted,
+          true,
+        );
+        self.text(title, text, 15, true, ink, true);
+      }
+      Role::Current => {
+        self.round(r, px(4), if hot { c.raised } else { c.surface });
+        let button = RECT {
+          left: r.right - px(85),
+          ..r
+        };
+        self.text(
+          button,
+          "Modifier",
           14,
           true,
-          if active || hot { ink } else { c.muted },
+          if hot { ink } else { c.muted },
+          true,
+        );
+        let lines = RECT {
+          left: r.left + px(12),
+          right: button.left,
+          ..r
+        };
+        self.text(
+          RECT {
+            bottom: mid + one,
+            ..lines
+          },
+          text,
+          15,
+          true,
+          ink,
+          false,
+        );
+        self.text(
+          RECT { top: mid, ..lines },
+          detail,
+          12,
+          false,
+          c.muted,
+          false,
+        );
+      }
+      Role::Sound => {
+        let size = px(21);
+        let box_rect = RECT {
+          right: r.left + size,
+          top: mid - size / 2,
+          bottom: mid - size / 2 + size,
+          ..r
+        };
+        self.round(
+          box_rect,
+          px(4),
+          if active {
+            c.accent
+          } else if disabled {
+            c.line
+          } else {
+            c.muted
+          },
+        );
+        if !active {
+          self.round(inset(box_rect, one, one), px(3), c.panel);
+        }
+        if selected {
+          self.text(
+            box_rect,
+            "✓",
+            16,
+            true,
+            if active { c.inverse } else { c.muted },
+            true,
+          );
+        }
+        let lines = RECT {
+          left: box_rect.right + px(10),
+          ..r
+        };
+        self.text(
+          RECT {
+            bottom: mid + one,
+            ..lines
+          },
+          text,
+          15,
+          false,
+          ink,
+          false,
+        );
+        self.text(
+          RECT { top: mid, ..lines },
+          detail,
+          12,
+          false,
+          c.muted,
+          false,
+        );
+      }
+      Role::Segment => {
+        self.round(r, px(2), if active { c.accent } else { c.line });
+        if !active {
+          self.round(
+            inset(r, one, one),
+            one,
+            if hot { c.raised } else { c.surface },
+          );
+        }
+        self.text(
+          inset(r, px(1), 0),
+          text,
+          15,
+          true,
+          if active { c.inverse } else { ink },
           true,
         );
       }
       Role::Share => {
         self.round(
           r,
-          px(8),
+          px(4),
           if disabled {
-            c.line
+            c.inactive
           } else if hot {
-            c.ink
+            c.selected
           } else {
             c.accent
           },
@@ -445,10 +610,10 @@ impl Row<'_> {
       }
       Role::Cancel | Role::Close => {
         if hot {
-          self.round(r, px(8), c.raised);
+          self.round(r, px(4), c.raised);
         }
         if role == Role::Close {
-          self.text(r, "×", 24, false, if hot { ink } else { c.muted }, true);
+          self.text(r, "×", 26, false, if hot { ink } else { c.muted }, true);
         } else {
           self.text(r, text, 15, true, ink, true);
         }
@@ -468,7 +633,7 @@ mod tests {
   use super::*;
 
   #[test]
-  fn palette_matches_rustcord_and_keeps_text_legible() {
+  fn discord_surfaces_keep_text_legible() {
     fn luminance(c: COLORREF) -> f64 {
       let channel = |shift: u32| {
         let v = f64::from((c.0 >> shift) & 255) / 255.0;
@@ -484,11 +649,11 @@ mod tests {
     for (light, expected) in [
       (
         false,
-        [0x111419, 0x191d23, 0x191d23, 0x242a32, 0x303740, 0x92c8f6],
+        [0x2b2d31, 0x313338, 0x1e1f22, 0x404249, 0x3f4147, 0x5865f2],
       ),
       (
         true,
-        [0xf2f5f8, 0xffffff, 0xffffff, 0xe6ebf0, 0xd3dae0, 0x185a8d],
+        [0xf2f3f5, 0xffffff, 0xebedef, 0xe3e5e8, 0xd9dbdf, 0x5865f2],
       ),
     ] {
       let c = Palette::new(light);
@@ -500,8 +665,9 @@ mod tests {
         (c.ink, c.panel),
         (c.muted, c.surface),
         (c.muted, c.raised),
-        (c.muted, c.selected),
+        (c.inverse, c.selected),
         (c.inverse, c.accent),
+        (c.muted, c.inactive),
         (c.muted, c.line),
       ] {
         let (x, y) = (luminance(text), luminance(bg));

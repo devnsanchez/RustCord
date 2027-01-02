@@ -79,8 +79,9 @@ function fixture({ autoBuffer = true, cancellation = false, audio = false, denie
         if (choice && bytes.buffer !== buffer) {
           assert.equal(bytes.byteLength,init.codedWidth * init.codedHeight * 4)
           assert.equal(bytes[0],91)
-        } else if (authorized) {
+        } else if (authorized || bytes.buffer === buffer) {
           assert.equal(bytes.buffer, buffer)
+          assert.equal(bytes.byteLength,init.codedWidth * init.codedHeight * 4)
           assert.ok(bytes.byteOffset + bytes.byteLength <= videoBytes)
         } else assert.equal(bytes, buffer)
         this.init = init
@@ -833,6 +834,60 @@ test('window capture and non-boolean desktop flags never add a control', async (
     await opening
     assert.equal(roots.length, 0)
     f.track.stop()
+    f.verify()
+  }
+})
+
+test('GPU reduction keeps the original size, the PCM boundary and the live rate across both transports', async () => {
+  for (const shared of [true,false]) {
+    const choice = {resolution:720, fps:60, sound:true, shared}
+    const f = fixture({choice, audio:true, autoBuffer:shared})
+    const opening = f.launch({sound:true,hint:''})
+    await flush()
+    const frame = () => {
+      if (shared) {
+        f.packet(1920,17)
+        f.frame([4,2,1920,8,4])
+      } else {
+        const bytes = new Uint8Array(12+32+1920+8)
+        new Int32Array(bytes.buffer,0,3).set([4,2,1920])
+        bytes.fill(91,12,44)
+        bytes.fill(17,44,44+1920)
+        new Uint32Array(bytes.buffer,44+1920,2).set([8,4])
+        f.frame(bytes.buffer)
+      }
+    }
+    frame()
+    const stream = await opening
+    const api = stream.rustcordVideo
+    assert.deepEqual(api.get(), {width:8,height:4,resolution:720,fps:60})
+    assert.equal(f.writes[0].init.codedWidth,4)
+    assert.equal(f.track.contentHint,'motion')
+    assert.ok(f.audioWrites[0].init.data.every(x=>x===17))
+    const change = api.set(0,30)
+    frame()
+    await flush()
+    const request = f.calls.at(-1)[1]
+    assert.equal(request.resolution,0)
+    assert.equal(request.fps,30)
+    frame()
+    await change
+    assert.equal(f.writes.at(-1).init.displayWidth,8)
+    assert.equal(f.track.contentHint,'detail')
+    assert.equal(stream.getAudioTracks().length,1)
+    f.track.stop()
+    f.verify(shared)
+  }
+})
+
+test('malformed native source dimensions cannot change track settings', async () => {
+  for (const dimensions of [[8,4,0,4,2],[8,4,0,16385,4],[8,4,0,8192,8192]]) {
+    const f = fixture()
+    const failed = assert.rejects(f.launch(), /RustCord\/dimensions/)
+    await flush()
+    f.frame(dimensions)
+    await failed
+    assert.equal(f.writes.length,0)
     f.verify()
   }
 })
