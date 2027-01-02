@@ -1,4 +1,4 @@
-name: Qualification ponctuelle de RustCord 7.1.14
+name: Qualification ponctuelle de RustCord 7.1.15
 
 on:
   workflow_dispatch:
@@ -10,7 +10,7 @@ on:
 
 permissions: {}
 concurrency:
-  group: qualification-rustcord-7114
+  group: qualification-rustcord-7115
   cancel-in-progress: false
 
 jobs:
@@ -35,10 +35,10 @@ jobs:
               $env:GITHUB_SHA -cnotmatch '\A[a-f0-9]{40}\z') { throw 'Environnement invalide.' }
           git -c credential.helper= -c credential.interactive=false clone --depth 2 --no-tags --single-branch --branch main https://github.com/devnsanchez/RustCord.git .
           if ($LASTEXITCODE -or (git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Révision remplacée.' }
-          if ((git rev-parse HEAD~1) -cne 'e120d513fbd9c9c42c88dd9fc47dc3b95b432de5' -or
+          if ((git rev-parse HEAD~1) -cne '4fb172f53abb9b47dee5c8124c3366f9bdcc469d' -or
               ((git diff --name-only HEAD~1 HEAD) -join ',') -cne '.github/workflows/qualifier-exe.yml' -or
-              (Get-Content package.json -Raw | ConvertFrom-Json).version -cne '7.1.14') {
-            throw 'Qualification réservée aux sources contrôlées de RustCord 7.1.14.'
+              (Get-Content package.json -Raw | ConvertFrom-Json).version -cne '7.1.15') {
+            throw 'Qualification réservée aux sources contrôlées de RustCord 7.1.15.'
           }
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
@@ -115,7 +115,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           Set-Location -LiteralPath $env:RUSTCORD_BUILD
-          if ($env:VERSION -cne '7.1.14' -or $env:ASSET -cne 'dist/RustPilot-dorion-7.1.14-windows-x64-setup.exe') { throw 'Paquet inattendu.' }
+          if ($env:VERSION -cne '7.1.15' -or $env:ASSET -cne 'dist/RustPilot-dorion-7.1.15-windows-x64-setup.exe') { throw 'Paquet inattendu.' }
           $files = @(Get-ChildItem "$env:RUNNER_TEMP/RustCordPayload" -Recurse -File)
           foreach ($check in @('src-tauri/extension/background.js','src-tauri/extension/dnr-rules.json','NOTICE.md','LICENSE','packaging/Shelter-LICENSE')) {
             $found = @($files | Where-Object Name -eq (Split-Path -Leaf $check))
@@ -129,8 +129,8 @@ jobs:
           $repo = $env:GITHUB_REPOSITORY
           $head = gh api "repos/$repo/commits/main" --jq .sha
           if ($LASTEXITCODE -or $head -cne $env:GITHUB_SHA) { throw 'Révision remplacée.' }
-          $notes = "RustCord 7.1.14 pour Windows x64. Réduction des copies en mémoire et des tampons vidéo, préférences audio et badges de notification. Paquet non signé. Sources GPL-3.0 disponibles avec la publication. Client indépendant, les modifications du client sont contraires aux règles de Discord. SHA-256 $sha"
-          gh release create $tag $env:ASSET --repo $repo --target $env:GITHUB_SHA --draft --title 'RustCord 7.1.14 · Windows x64' --notes $notes
+          $notes = "RustCord 7.1.15 pour Windows x64. Partage avec réduction GPU compatible, modes Vidéo fluide et Texte net, réglages en direct et nouveau sélecteur. Retrait du relais HTTP natif, respect des règles de sécurité du site et vérification des modules intégrés. Paquet non signé. Sources GPL-3.0 disponibles avec la publication. Client indépendant, les modifications du client sont contraires aux règles de Discord. SHA-256 $sha"
+          gh release create $tag $env:ASSET --repo $repo --target $env:GITHUB_SHA --draft --title 'RustCord 7.1.15 · Windows x64' --notes $notes
           if ($LASTEXITCODE) { throw 'Création du brouillon impossible.' }
           $release = gh api "repos/$repo/releases?per_page=100" | ConvertFrom-Json
           if ($LASTEXITCODE) { throw 'Relecture impossible.' }
@@ -151,7 +151,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        baseline: ['fresh', '7.1.8']
+        baseline: ['fresh', '7.1.14']
     # Un brouillon exige le droit de publication, même pour la seule lecture.
     permissions:
       contents: write
@@ -179,7 +179,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           if ($env:GH_TOKEN -or $env:GITHUB_TOKEN -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
-              $env:RUNNER_OS -cne 'Windows' -or $env:BASELINE -notin @('fresh','7.1.8')) { throw 'Test non isolé.' }
+              $env:RUNNER_OS -cne 'Windows' -or $env:BASELINE -notin @('fresh','7.1.14')) { throw 'Test non isolé.' }
           $base = Join-Path $env:LOCALAPPDATA 'Dorion'
           $profile = Join-Path $env:APPDATA 'dorion'
           $entry = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\RustCord'
@@ -191,16 +191,16 @@ jobs:
                 (Get-ItemPropertyValue $entry DisplayVersion) -cne $version -or (Get-ItemPropertyValue $entry InstallLocation) -ine $base -or
                 (Get-Process -Name RustCord,Dorion -ErrorAction SilentlyContinue)) { throw "Installation incorrecte de $version." }
           }
-          if ($env:BASELINE -eq '7.1.8') {
-            Invoke-WebRequest -Uri 'https://github.com/devnsanchez/RustCord/releases/download/windows-3ad2444c7aa01e6f12398c1e6d08d388aa628776/RustPilot-dorion-7.1.8-windows-x64-setup.exe' -OutFile previous.exe -TimeoutSec 90
-            Install-CheckedPackage previous.exe '565b8e55bbf7858aeba46a9c88a3725b0d7f5cc97a46135bca822a1ec45a13f7' '7.1.8'
+          if ($env:BASELINE -eq '7.1.14') {
+            Invoke-WebRequest -Uri 'https://github.com/devnsanchez/RustCord/releases/download/windows-d77ac29d6a6b782458a90db649afe1b118cde0f8/RustPilot-dorion-7.1.14-windows-x64-setup.exe' -OutFile previous.exe -TimeoutSec 90
+            Install-CheckedPackage previous.exe 'aa86a461557cb37762d61c661f5a088a42373403811a608c3c7b075b0c19bd55' '7.1.14'
             $data = "$profile\profiles\test\webdata"
             [void][IO.Directory]::CreateDirectory($data)
             [IO.File]::WriteAllText("$profile\config.json",'{"profile":"test"}')
             [IO.File]::WriteAllText("$data\fixture.txt",'RustCord migration test')
           }
-          Install-CheckedPackage candidate.exe $env:EXPECTED '7.1.14'
-          if ($env:BASELINE -eq '7.1.8' -and ([IO.File]::ReadAllText("$profile\config.json") -cne '{"profile":"test"}' -or
+          Install-CheckedPackage candidate.exe $env:EXPECTED '7.1.15'
+          if ($env:BASELINE -eq '7.1.14' -and ([IO.File]::ReadAllText("$profile\config.json") -cne '{"profile":"test"}' -or
               [IO.File]::ReadAllText("$data\fixture.txt") -cne 'RustCord migration test')) { throw 'Profil modifié.' }
           7z x candidate.exe -ocheck -y | Out-Null
           if ($LASTEXITCODE) { throw 'Extraction impossible.' }
@@ -209,4 +209,4 @@ jobs:
             $source = @($files | Where-Object Name -eq (Split-Path -Leaf $rel))
             if ($source.Count -ne 1 -or (Get-FileHash $source[0].FullName).Hash -ne (Get-FileHash (Join-Path $base $rel)).Hash) { throw "Installation non conforme pour $rel." }
           }
-          Write-Output "RustCord $env:BASELINE vers 7.1.14, huit fichiers vérifiés, SHA-256 $env:EXPECTED"
+          Write-Output "RustCord $env:BASELINE vers 7.1.15, huit fichiers vérifiés, SHA-256 $env:EXPECTED"
